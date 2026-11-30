@@ -28,7 +28,10 @@ self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
     await Promise.all(keys.filter((k) => !k.startsWith(VERSION)).map((k) => caches.delete(k)));
-    if (self.registration.navigationPreload) await self.registration.navigationPreload.enable();
+    // Apagada a propósito: con la precarga, una navegación que el SW deja pasar (/api/auth/github)
+    // salía dos veces a la red. Se llama disable() porque el estado se guarda en el registro y
+    // sobrevive a las versiones: quitar la línea no la apagaría donde ya estaba activa.
+    if (self.registration.navigationPreload) await self.registration.navigationPreload.disable();
     await self.clients.claim();
   })());
 });
@@ -46,7 +49,7 @@ self.addEventListener('fetch', (event) => {
   if (req.mode === 'navigate') {
     event.respondWith((async () => {
       try {
-        const res = (await event.preloadResponse) || (await fetch(req));
+        const res = await fetch(req);
         if (res.ok) {
           const cache = await caches.open(SHELL_CACHE);
           cache.put('/', res.clone());   // SPA: cualquier ruta usa el mismo index.html
