@@ -155,6 +155,7 @@ app.get('/auth/google/callback',
             sameSite: 'strict',
             maxAge: 7 * 24 * 60 * 60 * 1000
         });
+        registerUserLogin(req.user);   // registro de Espacios: buscar usuarios por nickname o correo
         logger.info({
             event: 'login',
             provider: 'google',
@@ -179,6 +180,7 @@ app.get('/auth/github/callback',
             sameSite: 'strict',
             maxAge: 7 * 24 * 60 * 60 * 1000
         });
+        registerUserLogin(req.user);   // registro de Espacios: buscar usuarios por nickname o correo
         logger.info({
             event: 'login',
             provider: 'github',
@@ -1504,9 +1506,13 @@ async function migrateEnvLabels() {
     fs.writeFileSync(done, new Date().toISOString());
 }
 
-async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, rootDir = null) {
+async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, rootDir = null, spacePlan = null) {
     // Etiqueta solo si el usuario eligió carpeta (ver deployApp)
     const rootLabel = rootDir ? { "deploy.rootDir": rootDir } : {};
+    // Espacio: la memoria del deploy se reparte; el frontend (nginx con estáticos) necesita poco
+    const frontendMb = spacePlan ? Math.min(64, Math.floor(spacePlan.memoryMb / 2)) : 0;
+    const backendLimits = spacePlan ? spaceContainerLimits(spacePlan.memoryMb - frontendMb) : { host: {}, labels: {} };
+    const frontendLimits = spacePlan ? spaceContainerLimits(frontendMb) : { host: {}, labels: {} };
     const { backend, frontend } = deployPlan;
     const userEnv = getDeployEnv(subdomain);
     const backendImageName = `user-app-${subdomain.toLowerCase()}-backend`;
@@ -1616,11 +1622,13 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
                 "deploy.db.password":   dbCredentials.dbPassword,
                 "deploy.db.adminerUrl": dbCredentials.adminerUrl || '',
             } : {}),
+            ...backendLimits.labels,
         },
         HostConfig: {
             NetworkMode: "deploys_internal_network",
             RestartPolicy: { Name: "always" },
             Privileged: true,
+            ...backendLimits.host,
         }
     });
     await backendContainer.start();
@@ -1652,10 +1660,12 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             "deploy.timestamp": new Date().toISOString(),
             "deploy.userId": userId || 'anonymous',
             "deploy.userEmail": userEmail || 'anonymous',
+            ...frontendLimits.labels,
         },
         HostConfig: {
             NetworkMode: "deploys_internal_network",
             RestartPolicy: { Name: "always" },
+            ...frontendLimits.host,
         }
     });
     await frontendContainer.start();
@@ -2254,7 +2264,8 @@ function runExclusiveFlutterBuild(subdomain, task) {
 
 // rootDir: carpeta del repo a desplegar ('.', 'backend', 'apps/web'…). null = deploy anterior
 // al Directorio raíz: raíz del repo con la detección automática de siempre.
-async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userEmail = 'anonymous', rootDir = null) {
+// opts.memoryMb: memoria pedida (solo usuarios con Espacio; sin ella se reutiliza la del deploy actual)
+async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userEmail = 'anonymous', rootDir = null, opts = {}) {
     // Única fuente de las variables: el formulario, el Redeploy y el webhook ya no las pasan
     const userEnv = getDeployEnv(subdomain);
     const tempDir = path.join(__dirname, 'temp');
@@ -2269,6 +2280,11 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
     const imageName = `user-app-${subdomain.toLowerCase()}`;
 
     try {
+        // Espacio del usuario: suspensión, deploys y RAM se comprueban antes de clonar.
+        // Pasa también por aquí el webhook, así que un espacio suspendido no se redespliega solo.
+        const spacePlan = await spaceDeployPlan(userId, subdomain, opts.memoryMb);
+        if (spacePlan) deployLog(subdomain, 'info', `Espacio: ${spacePlan.memoryMb} MB de RAM para este deploy`);
+
         console.log(`-------------------------------------------`);
         console.log(`Iniciando despliegue para: ${subdomain}`);
         console.log(`Repositorio: ${repoUrl}`);
@@ -2414,7 +2430,7 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
         const dbType = detectDatabase(repoPath);
 
         if (deployPlan && deployPlan.mode === 'dual') {
-            return await deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, explicitRoot ? rootDir : null);
+            return await deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, explicitRoot ? rootDir : null, spacePlan);
         }
 
         // Si es modo 'single', adaptar a la variable monorepoApp existente para no romper monorepo-compose.md
@@ -2889,11 +2905,14 @@ EXPOSE ${appPort}
                     "deploy.db.adminerUrl": dbCredentials.adminerUrl,
                 } : {}),
                 ...customDomainLabels,
+                ...(spacePlan ? spaceContainerLimits(spacePlan.memoryMb).labels : {}),
             },
             HostConfig: {
                 NetworkMode: "deploys_internal_network",
                 RestartPolicy: { Name: "always" },
-                Privileged: true
+                Privileged: true,
+                // Espacio: tope de memoria, sin swap, PIDs y CPU limitados, sin Privileged
+                ...(spacePlan ? spaceContainerLimits(spacePlan.memoryMb).host : {}),
             }
         });
 
@@ -3008,6 +3027,21 @@ app.post('/deploy', requireAuth, async (req, res) => {
         });
     }
 
+    // Espacio: memoria pedida para este deploy (MB, entero). Sin ella, la del deploy actual o 256.
+    let memoryMb;
+    if (req.body.memoryMb !== undefined && req.body.memoryMb !== null && req.body.memoryMb !== '') {
+        memoryMb = Number(req.body.memoryMb);
+        if (!Number.isInteger(memoryMb) || memoryMb < 1 || memoryMb > 65536) {
+            return res.status(400).json({ status: 'error', details: 'Memoria inválida: escribe un número entero de MB' });
+        }
+    }
+    // Usuario con espacio: suspendido, sin deploys libres o sin RAM → se avisa antes de clonar nada
+    try {
+        await spaceDeployPlan(userId, subdomain, memoryMb);
+    } catch (e) {
+        return res.status(e.status || 400).json({ status: 'error', code: 'SPACE_LIMIT', details: e.message });
+    }
+
     // Nadie tiene límite de proyectos activos. El admin (ADMIN_GITHUB_IDS, sesión de GitHub)
     // tampoco tiene el de deploys por hora ni simultáneos.
     const unlimited = isAdminUser(req.user);
@@ -3037,7 +3071,7 @@ app.post('/deploy', requireAuth, async (req, res) => {
     startDeployTracking(userId);
     try {
         if (userEnv) setDeployEnv(subdomain, userId, userEnv);
-        const url = await deployApp(repoUrl, subdomain, actualBranch, userId, userEmail, rootDir);
+        const url = await deployApp(repoUrl, subdomain, actualBranch, userId, userEmail, rootDir, { memoryMb });
         saveDeployment(repoUrl, actualBranch, subdomain);
         logger.info({
             event: 'deploy_success',
@@ -3754,6 +3788,12 @@ app.get('/deploys', requireAuth, async (req, res) => {
             // Mantener el deployedAt más reciente entre los componentes del grupo
             if (labels['deploy.timestamp'] && labels['deploy.timestamp'] > grouped[subdomain].deployedAt) {
                 grouped[subdomain].deployedAt = labels['deploy.timestamp'];
+            }
+
+            // Espacio: memoria del deploy y si Docker lo mató por pasarse (solo se revisa si no está corriendo)
+            if (labels['deploy.memoryMb']) {
+                grouped[subdomain].memoryMb = (grouped[subdomain].memoryMb || 0) + (Number(labels['deploy.memoryMb']) || 0);
+                if (c.State !== 'running' && await containerOomKilled(c.Id)) grouped[subdomain].oomKilled = true;
             }
         }
 
@@ -4652,29 +4692,29 @@ function validFileName(name) {
     return n;
 }
 
-// Ruta relativa del cliente → ruta absoluta dentro de FILES_ROOT
-function filesResolve(rel = '') {
+// Ruta relativa del cliente → ruta absoluta dentro de root
+function filesResolve(root, rel = '') {
     if (typeof rel !== 'string') throw httpError(400, 'Ruta inválida');
     const parts = rel.split('/').filter(Boolean);
     if (parts.some(p => p === '.' || p === '..' || FILE_BAD_CHARS.test(p))) throw httpError(400, 'Ruta inválida');
-    return path.join(FILES_ROOT, ...parts);
+    return path.join(root, ...parts);
 }
 
-// Además de revisar el texto de la ruta, comprueba la ruta real en disco: un enlace simbólico no puede sacar de FILES_ROOT
-async function filesPath(rel, { mustExist = true } = {}) {
-    const abs = filesResolve(rel);
+// Además de revisar el texto de la ruta, comprueba la ruta real en disco: un enlace simbólico no puede sacar de root
+async function filesPath(root, rel, { mustExist = true } = {}) {
+    const abs = filesResolve(root, rel);
     const target = mustExist ? abs : path.dirname(abs);
     const [real, realRoot] = await Promise.all([
         fs.promises.realpath(target).catch(() => null),
-        fs.promises.realpath(FILES_ROOT),
+        fs.promises.realpath(root),
     ]);
     if (!real) throw httpError(404, 'No existe');
     if (real !== realRoot && !real.startsWith(realRoot + path.sep)) throw httpError(403, 'Ruta fuera de la carpeta de archivos');
     return abs;
 }
 
-async function filesDir(rel) {
-    const abs = await filesPath(rel);
+async function filesDir(root, rel) {
+    const abs = await filesPath(root, rel);
     if (!(await fs.promises.stat(abs)).isDirectory()) throw httpError(400, 'No es una carpeta');
     return abs;
 }
@@ -4692,299 +4732,912 @@ async function uniqueFilePath(dir, name) {
     return path.join(dir, candidate);
 }
 
-async function filesDisk() {
-    const s = await fs.promises.statfs(FILES_ROOT);
+async function filesDisk(root) {
+    const s = await fs.promises.statfs(root);
     return { free: s.bavail * s.bsize, total: s.blocks * s.bsize };
 }
 
-let filesUsageCache = { at: 0, bytes: 0 };
-async function filesFolderBytes() {
-    if (Date.now() - filesUsageCache.at < 30000) return filesUsageCache.bytes;
+// Bytes de una carpeta (recursivo, sin seguir enlaces). Cacheado 30 s por carpeta.
+const dirBytesCache = new Map();   // ruta → { at, bytes }
+async function dirBytes(dir, { fresh = false } = {}) {
+    const hit = dirBytesCache.get(dir);
+    if (!fresh && hit && Date.now() - hit.at < 30000) return hit.bytes;
     let total = 0;
-    const walk = async (dir) => {
-        for (const e of await fs.promises.readdir(dir, { withFileTypes: true })) {
-            const p = path.join(dir, e.name);
+    const walk = async (d) => {
+        let entries;
+        try { entries = await fs.promises.readdir(d, { withFileTypes: true }); } catch { return; }
+        for (const e of entries) {
+            const p = path.join(d, e.name);
             if (e.isDirectory()) await walk(p);
-            else if (e.isFile()) total += (await fs.promises.stat(p)).size;
+            else if (e.isFile()) total += (await fs.promises.stat(p).catch(() => ({ size: 0 }))).size;
         }
     };
-    await walk(FILES_ROOT);
-    filesUsageCache = { at: Date.now(), bytes: total };
+    await walk(dir);
+    dirBytesCache.set(dir, { at: Date.now(), bytes: total });
+    return total;
+}
+const forgetDirBytes = (dir) => dirBytesCache.delete(dir);
+
+/**
+ * Gestor de archivos reutilizable: lo usan Archivos (admin) y "Mi espacio" (cada usuario con su carpeta).
+ *   root(req)              → carpeta raíz de esta petición (el middleware del router ya validó el acceso)
+ *   tmpDir                 → subidas en curso; debe estar en el mismo montaje que root (rename atómico)
+ *   maxFileBytes(req)      → tope por archivo
+ *   reserve(req, bytes)    → lanza httpError si no caben `bytes` más (cuota o disco libre)
+ *   usage(req)             → cuerpo de GET /usage
+ *   linkSub(req)           → identidad que va en el enlace firmado de descarga
+ *   rootForLink(sub)       → raíz para un enlace firmado (null = ya no tiene acceso)
+ *   downloadPath           → ruta pública de descarga (con el prefijo /api del frontend)
+ *   audit(req, acción, ruta)
+ *   maxUploads(req)        → subidas simultáneas por raíz
+ */
+function createFilesRouter(opts) {
+    const router = express.Router();
+    const uploads = new Map();  // uploadId → { root, tmp, dir, name, size, received, last }
+    const rel = (req, abs) => path.relative(opts.root(req), abs);
+    const pendingBytes = (root) => [...uploads.values()].filter(u => u.root === root).reduce((s, u) => s + u.size, 0);
+
+    // Descarga con enlace firmado: va sin sesión (se abre en pestaña nueva o en el reproductor de video)
+    const download = async (req, res) => {
+        try {
+            const payload = jwt.verify(String(req.query.t || ''), FILE_LINK_KEY);
+            if (payload.k !== opts.kind) throw new Error('otro gestor');
+            const root = await opts.rootForLink(String(payload.sub));
+            if (!root) throw new Error('sin acceso');
+            const abs = await filesPath(root, payload.p);
+            if (!(await fs.promises.stat(abs)).isFile()) throw new Error('no es un archivo');
+
+            const name = path.basename(abs);
+            const ext = path.extname(name).slice(1).toLowerCase();
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Cache-Control', 'private, no-store');
+            if (payload.i === 1 && FILE_INLINE_TYPES[ext]) {
+                res.setHeader('Content-Type', FILE_INLINE_TYPES[ext]);
+                res.setHeader('Content-Disposition', 'inline');
+                // Defensa extra: aunque el tipo sea "seguro", la respuesta no puede ejecutar scripts
+                if (ext !== 'pdf') res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
+            } else {
+                res.attachment(name);
+            }
+            // sendFile soporta peticiones Range: se puede avanzar en videos y retomar descargas
+            res.sendFile(abs, { dotfiles: 'allow' }, (err) => {
+                if (err && !res.headersSent) res.status(err.status || 500).end();
+            });
+        } catch {
+            res.status(404).json({ error: 'Not found' });
+        }
+    };
+
+    // Listar una carpeta
+    router.get('/list', filesHandler(async (req, res) => {
+        const r = String(req.query.path || '');
+        const dir = await filesDir(opts.root(req), r);
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        const items = [];
+        for (const e of entries.slice(0, 5000)) {
+            if (e.isSymbolicLink() || (!e.isFile() && !e.isDirectory())) continue;
+            const st = await fs.promises.stat(path.join(dir, e.name)).catch(() => null);
+            if (!st) continue;
+            items.push({
+                name: e.name,
+                type: e.isDirectory() ? 'dir' : 'file',
+                size: e.isDirectory() ? null : st.size,
+                modified: st.mtime.toISOString(),
+                previewable: e.isFile() && !!FILE_INLINE_TYPES[path.extname(e.name).slice(1).toLowerCase()],
+            });
+        }
+        res.json({ path: r, items, truncated: entries.length > 5000 });
+    }));
+
+    // Espacio usado y disponible
+    router.get('/usage', filesHandler(async (req, res) => {
+        res.json(await opts.usage(req));
+    }));
+
+    // Crear carpeta
+    router.post('/mkdir', filesHandler(async (req, res) => {
+        const name = validFileName(req.body?.name);
+        if (!name) throw httpError(400, 'Nombre inválido');
+        const parent = await filesDir(opts.root(req), String(req.body?.path || ''));
+        const target = path.join(parent, name);
+        try {
+            await fs.promises.mkdir(target);
+        } catch (e) {
+            if (e.code === 'EEXIST') throw httpError(409, 'Ya existe un elemento con ese nombre');
+            throw e;
+        }
+        opts.audit(req, 'files_mkdir', rel(req, target));
+        res.status(201).json({ ok: true });
+    }));
+
+    // Renombrar o mover: "to" es la ruta completa de destino, incluido el nombre final
+    router.post('/move', filesHandler(async (req, res) => {
+        const root = opts.root(req);
+        const fromRel = String(req.body?.from || '');
+        const toParts = String(req.body?.to || '').split('/').filter(Boolean);
+        if (!fromRel.split('/').filter(Boolean).length) throw httpError(400, 'No se puede mover la carpeta raíz');
+        const newName = validFileName(toParts[toParts.length - 1]);
+        if (!newName) throw httpError(400, 'Nombre inválido');
+
+        const from = await filesPath(root, fromRel);
+        const toParent = await filesDir(root, toParts.slice(0, -1).join('/'));
+        const to = path.join(toParent, newName);
+
+        if (to === from) return res.json({ ok: true });
+        if (to.startsWith(from + path.sep)) throw httpError(400, 'No puedes mover una carpeta dentro de sí misma');
+        if (await filesExists(to)) throw httpError(409, 'Ya existe un elemento con ese nombre');
+
+        await fs.promises.rename(from, to);
+        opts.audit(req, 'files_move', `${fromRel} -> ${rel(req, to)}`);
+        res.json({ ok: true });
+    }));
+
+    // Eliminar archivos y carpetas (las carpetas con todo su contenido)
+    router.post('/delete', filesHandler(async (req, res) => {
+        const root = opts.root(req);
+        const paths = Array.isArray(req.body?.paths) ? req.body.paths.slice(0, 500) : [];
+        if (!paths.length) throw httpError(400, 'Nada que eliminar');
+        let removed = 0;
+        for (const r of paths.map(String)) {
+            if (!r.split('/').filter(Boolean).length) continue;       // nunca la carpeta raíz
+            try {
+                await fs.promises.rm(await filesPath(root, r), { recursive: true });
+                removed++;
+                opts.audit(req, 'files_delete', r);
+            } catch (e) {
+                if (e.status !== 404) throw e;
+            }
+        }
+        forgetDirBytes(root);
+        res.json({ ok: true, removed });
+    }));
+
+    // Enlace firmado para abrir o descargar un archivo
+    router.post('/link', filesHandler(async (req, res) => {
+        const r = String(req.body?.path || '');
+        const abs = await filesPath(opts.root(req), r);
+        if (!(await fs.promises.stat(abs)).isFile()) throw httpError(400, 'No es un archivo');
+        const ext = path.extname(abs).slice(1).toLowerCase();
+        const inline = req.body?.inline === true && !!FILE_INLINE_TYPES[ext];
+        const token = jwt.sign(
+            { k: opts.kind, sub: String(opts.linkSub(req)), p: r, i: inline ? 1 : 0 },
+            FILE_LINK_KEY,
+            { expiresIn: inline ? '4h' : '2m' },
+        );
+        res.json({ url: `${opts.downloadPath}?t=${encodeURIComponent(token)}` });
+    }));
+
+    // Leer un archivo de texto. Se rechaza si es binario o no es UTF-8 válido: guardarlo lo corrompería.
+    router.get('/content', filesHandler(async (req, res) => {
+        const abs = await filesPath(opts.root(req), String(req.query.path || ''));
+        const st = await fs.promises.stat(abs);
+        if (!st.isFile()) throw httpError(400, 'No es un archivo');
+        if (st.size > FILE_EDIT_MAX) throw httpError(413, `Solo se pueden editar archivos de hasta ${FILE_EDIT_MAX / 1024 ** 2} MB`);
+        const buf = await fs.promises.readFile(abs);
+        const text = buf.toString('utf8');
+        if (buf.subarray(0, 8000).includes(0) || !Buffer.from(text, 'utf8').equals(buf)) {
+            throw httpError(415, 'El archivo no es texto UTF-8');
+        }
+        res.json({ content: text, modified: String(st.mtimeMs) });
+    }));
+
+    // Guardar (o crear con ?create=1). ?expected= es el "modified" que se leyó: si el archivo cambió
+    // mientras tanto responde 409 en lugar de pisar los cambios de otro. El cuerpo va como texto plano
+    // porque el JSON global tiene límite de 1 MB.
+    router.put('/content',
+        express.text({ type: 'text/plain', limit: FILE_EDIT_MAX + 1024 }),
+        filesHandler(async (req, res) => {
+            const root = opts.root(req);
+            const r = String(req.query.path || '');
+            const create = req.query.create === '1';
+            if (typeof req.body !== 'string') throw httpError(400, 'Contenido inválido');
+            const newSize = Buffer.byteLength(req.body);
+            if (newSize > FILE_EDIT_MAX) throw httpError(413, 'El contenido es demasiado grande');
+
+            let abs, oldSize = 0;
+            if (create) {
+                const parts = r.split('/').filter(Boolean);
+                const name = validFileName(parts.pop());
+                if (!name) throw httpError(400, 'Nombre inválido');
+                abs = path.join(await filesDir(root, parts.join('/')), name);
+                if (await filesExists(abs)) throw httpError(409, 'Ya existe un elemento con ese nombre');
+            } else {
+                abs = await filesPath(root, r);
+                const st = await fs.promises.stat(abs);
+                if (!st.isFile()) throw httpError(400, 'No es un archivo');
+                if (req.query.expected && String(st.mtimeMs) !== String(req.query.expected)) {
+                    return res.status(409).json({ error: 'El archivo cambió desde que lo abriste', conflict: true });
+                }
+                oldSize = st.size;
+            }
+            if (newSize > oldSize) await opts.reserve(req, newSize - oldSize);
+
+            // Escribir aparte y renombrar: si algo falla a la mitad, el archivo original queda intacto
+            const tmp = path.join(opts.tmpDir, `${crypto.randomUUID()}.edit`);
+            try {
+                await fs.promises.writeFile(tmp, req.body, 'utf8');
+                await fs.promises.rename(tmp, abs);
+            } finally {
+                await fs.promises.rm(tmp, { force: true });
+            }
+            const st = await fs.promises.stat(abs);
+            forgetDirBytes(root);
+            opts.audit(req, create ? 'files_create' : 'files_edit', rel(req, abs));
+            res.json({ ok: true, modified: String(st.mtimeMs), size: st.size });
+        }));
+
+    // ── Subida por trozos (Cloudflare rechaza peticiones de más de 100 MB) ──
+    router.post('/upload/init', filesHandler(async (req, res) => {
+        const root = opts.root(req);
+        const name = validFileName(req.body?.name);
+        if (!name) throw httpError(400, 'Nombre de archivo inválido');
+        const size = Number(req.body?.size);
+        if (!Number.isSafeInteger(size) || size < 0) throw httpError(400, 'Tamaño inválido');
+        const maxFile = opts.maxFileBytes(req);
+        if (size > maxFile) throw httpError(413, `El límite por archivo es ${fmtMb(maxFile)}`);
+        if ([...uploads.values()].filter(u => u.root === root).length >= opts.maxUploads(req)) {
+            throw httpError(429, 'Demasiadas subidas en curso');
+        }
+
+        const dir = await filesDir(root, String(req.body?.path || ''));
+        // Lo que ya se está subiendo también cuenta: varias subidas a la vez no pueden pasarse juntas
+        await opts.reserve(req, size + pendingBytes(root));
+
+        const id = crypto.randomUUID();
+        const tmp = path.join(opts.tmpDir, `${id}.part`);
+        await fs.promises.writeFile(tmp, '');
+        uploads.set(id, { root, tmp, dir, name, size, received: 0, last: Date.now() });
+        res.json({ uploadId: id });
+    }));
+
+    // Una subida solo la toca quien la empezó (misma raíz)
+    const ownUpload = (req) => {
+        const up = uploads.get(req.params.id);
+        return up && up.root === opts.root(req) ? up : null;
+    };
+
+    // Un trozo. Se escribe en su posición exacta, así que reintentar un trozo es seguro.
+    router.put('/upload/:id',
+        express.raw({ type: 'application/octet-stream', limit: FILE_CHUNK_MAX }),
+        filesHandler(async (req, res) => {
+            const up = ownUpload(req);
+            if (!up) throw httpError(404, 'La subida expiró o el panel se reinició. Vuelve a subir el archivo.');
+            const offset = Number(req.query.offset);
+            const chunk = req.body;
+            if (!Number.isSafeInteger(offset) || offset < 0) throw httpError(400, 'Offset inválido');
+            if (!Buffer.isBuffer(chunk) || chunk.length === 0) throw httpError(400, 'Trozo vacío');
+            if (offset > up.received) return res.status(409).json({ error: 'Trozo fuera de orden', received: up.received });
+            if (offset + chunk.length > up.size) throw httpError(400, 'El trozo excede el tamaño declarado');
+
+            const fh = await fs.promises.open(up.tmp, 'r+');
+            try {
+                await fh.write(chunk, 0, chunk.length, offset);
+            } finally {
+                await fh.close();
+            }
+            up.received = Math.max(up.received, offset + chunk.length);
+            up.last = Date.now();
+            res.json({ received: up.received });
+        }));
+
+    // Terminar: mueve el archivo a su carpeta (si ya existe uno igual, agrega " (1)")
+    router.post('/upload/:id/complete', filesHandler(async (req, res) => {
+        const up = ownUpload(req);
+        if (!up) throw httpError(404, 'La subida expiró o el panel se reinició.');
+        if (up.received !== up.size) throw httpError(400, `Faltan datos: ${up.received} de ${up.size} bytes`);
+        // Se vuelve a medir con lo que hay ahora en disco: si ya no cabe, el archivo no entra
+        uploads.delete(req.params.id);
+        try {
+            forgetDirBytes(up.root);
+            await opts.reserve(req, up.size + pendingBytes(up.root), { fresh: true });
+        } catch (e) {
+            await fs.promises.rm(up.tmp, { force: true });
+            throw e;
+        }
+        const dest = await uniqueFilePath(up.dir, up.name);
+        await fs.promises.rename(up.tmp, dest);
+        forgetDirBytes(up.root);
+        opts.audit(req, 'files_upload', rel(req, dest));
+        res.json({ ok: true, name: path.basename(dest) });
+    }));
+
+    // Cancelar
+    router.delete('/upload/:id', filesHandler(async (req, res) => {
+        const up = ownUpload(req);
+        if (up) {
+            uploads.delete(req.params.id);
+            await fs.promises.rm(up.tmp, { force: true });
+        }
+        res.json({ ok: true });
+    }));
+
+    // Subidas abandonadas: se borran a las 6 horas sin actividad
+    setInterval(() => {
+        const now = Date.now();
+        for (const [id, up] of uploads) {
+            if (now - up.last > 6 * 3600 * 1000) {
+                uploads.delete(id);
+                fs.promises.rm(up.tmp, { force: true }).catch(() => {});
+            }
+        }
+    }, 10 * 60 * 1000).unref();
+
+    // Lo que tenga el usuario abierto (p. ej. al quitarle el espacio): se cancela todo lo de esa raíz
+    const dropUploads = (root) => {
+        for (const [id, up] of uploads) {
+            if (up.root === root) { uploads.delete(id); fs.promises.rm(up.tmp, { force: true }).catch(() => {}); }
+        }
+    };
+
+    return { router, download, dropUploads };
+}
+
+function fmtMb(bytes) {
+    return bytes >= 1024 ** 3 ? `${+(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`;
+}
+
+const FILE_EDIT_MAX = 2 * 1024 * 1024;  // más que esto no es cómodo de editar en el navegador
+
+// ── Archivos del admin: sesión de GitHub + ID de admin, sin TOTP ──
+const adminFiles = createFilesRouter({
+    kind: 'admin',
+    root: () => FILES_ROOT,
+    tmpDir: FILES_TMP,
+    maxFileBytes: () => FILE_MAX_BYTES,
+    maxUploads: () => 20,
+    reserve: async (req, bytes) => {
+        const { free } = await filesDisk(FILES_ROOT);
+        if (free - bytes < FILE_MIN_FREE_BYTES) {
+            throw httpError(507, 'No hay espacio suficiente: se reservan 5 GB libres para el servidor');
+        }
+    },
+    usage: async () => ({ disk: await filesDisk(FILES_ROOT), filesBytes: await dirBytes(FILES_ROOT), reserve: FILE_MIN_FREE_BYTES }),
+    linkSub: (req) => req.adminUser.id,
+    rootForLink: async (sub) => (ADMIN_GITHUB_IDS.includes(sub) ? FILES_ROOT : null),
+    downloadPath: '/api/admin/files/download',
+    audit: (req, action, target) => audit(req, action, target),
+});
+// La descarga va ANTES del router: el enlace lleva su propio token de corta duración
+app.get('/admin/files/download', adminFiles.download);
+app.use('/admin/files', requireAdmin, adminFiles.router);
+
+// ==========================================
+// --- ESPACIOS DE SERVIDOR POR USUARIO ---
+// ==========================================
+// Un plan que el admin habilita desde la Console: tope de RAM (suma de sus deploys), disco para
+// sus archivos y número de deploys. El usuario se identifica igual que en la etiqueta
+// deploy.userId: el ID numérico de GitHub (o el de Google si entró con Google), nunca el nickname.
+const SPACES_DIR = process.env.SPACES_DIR || path.join(DEPLOYS_DIR, 'spaces');
+const SPACES_FILE = path.join(SPACES_DIR, 'spaces.json');
+const SPACE_USERS_FILE = path.join(SPACES_DIR, 'users.json');
+const SPACES_AUDIT_FILE = path.join(SPACES_DIR, 'audit.log');
+const SPACE_FILES_DIR = path.join(SPACES_DIR, 'files');
+const SPACE_TMP_DIR = path.join(SPACES_DIR, 'tmp');   // dentro del mismo volumen que files/: el rename es atómico
+const SPACE_DEFAULTS = { ramMb: 1024, diskMb: 5120, maxDeploys: 10 };
+const SPACE_RANGES = { ramMb: [128, 8192], diskMb: [256, 102400], maxDeploys: [1, 50] };
+const SPACE_DEPLOY_MB = 256;        // memoria por deploy si el usuario no pide otra
+const SPACE_MIN_DEPLOY_MB = 64;
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9-]{1,39}$/;
+
+try {
+    fs.mkdirSync(SPACE_FILES_DIR, { recursive: true });
+    fs.rmSync(SPACE_TMP_DIR, { recursive: true, force: true });   // subidas a medias de un arranque anterior
+    fs.mkdirSync(SPACE_TMP_DIR, { recursive: true });
+} catch (e) {
+    console.warn('[Spaces] No se pudo preparar la carpeta de espacios:', e.message);
+}
+
+function readJsonFile(file) {
+    try {
+        const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+        return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    } catch { return {}; }
+}
+
+// Escritura atómica: si el proceso muere a la mitad, el archivo anterior queda intacto
+function writeJsonFile(file, data) {
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, file);
+}
+
+// ── Registro de usuarios (para buscarlos por nickname, correo o nombre) ──
+function registerUserLogin(user) {
+    if (!user?.id) return;
+    try {
+        const users = readJsonFile(SPACE_USERS_FILE);
+        const id = String(user.id);
+        const prev = users[id] || {};
+        users[id] = {
+            provider: user.provider || prev.provider || 'github',
+            login: user.username || prev.login || null,
+            email: user.email || prev.email || null,
+            name: user.name || prev.name || null,
+            avatar: user.avatar || prev.avatar || null,
+            lastLogin: new Date().toISOString(),
+        };
+        writeJsonFile(SPACE_USERS_FILE, users);
+        // Si el admin lo preasignó antes de su primer login, el espacio toma sus datos reales
+        const spaces = readJsonFile(SPACES_FILE);
+        if (spaces[id]) {
+            spaces[id] = { ...spaces[id], login: users[id].login || spaces[id].login, email: users[id].email || spaces[id].email };
+            writeJsonFile(SPACES_FILE, spaces);
+        }
+    } catch (e) {
+        console.warn('[Spaces] No se pudo registrar el login:', e.message);
+    }
+}
+
+// ── Almacén de espacios ──
+function listSpaces() { return readJsonFile(SPACES_FILE); }
+function getSpace(userId) {
+    const s = userId == null ? null : listSpaces()[String(userId)];
+    return s && s.enabled ? s : null;
+}
+function createSpace(data) {
+    const spaces = listSpaces();
+    spaces[data.userId] = data;
+    writeJsonFile(SPACES_FILE, spaces);
+    fs.mkdirSync(spaceFilesRoot(data.userId), { recursive: true });
+    return data;
+}
+function updateSpace(userId, patch) {
+    const spaces = listSpaces();
+    if (!spaces[userId]) return null;
+    spaces[userId] = { ...spaces[userId], ...patch, updatedAt: new Date().toISOString() };
+    writeJsonFile(SPACES_FILE, spaces);
+    return spaces[userId];
+}
+function deleteSpace(userId) {
+    const spaces = listSpaces();
+    delete spaces[userId];
+    writeJsonFile(SPACES_FILE, spaces);
+}
+
+function spaceFilesRoot(userId) {
+    const id = String(userId);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw httpError(400, 'Usuario inválido');
+    return path.join(SPACE_FILES_DIR, id);
+}
+
+// Límites del admin: enteros dentro de rango. Devuelve { values } o { error }.
+function parseSpaceLimits(body, base = SPACE_DEFAULTS) {
+    const out = {};
+    const labels = { ramMb: 'La RAM', diskMb: 'El disco', maxDeploys: 'El máximo de deploys' };
+    for (const key of Object.keys(SPACE_RANGES)) {
+        const raw = body?.[key];
+        const v = raw === undefined || raw === null || raw === '' ? base[key] : Number(raw);
+        const [min, max] = SPACE_RANGES[key];
+        if (!Number.isInteger(v) || v < min || v > max) return { error: `${labels[key]} debe ser un entero entre ${min} y ${max}` };
+        out[key] = v;
+    }
+    if (body?.note !== undefined) {
+        if (typeof body.note !== 'string' || body.note.length > 500) return { error: 'La nota no puede pasar de 500 caracteres' };
+        out.note = body.note.trim();
+    }
+    return { values: out };
+}
+
+function spaceAudit(req, action, userId, extra = {}) {
+    const admin = req.adminUser?.username || String(req.adminUser?.id || '');
+    const line = { ts: new Date().toISOString(), admin, action, userId: String(userId), ...extra };
+    try { fs.appendFileSync(SPACES_AUDIT_FILE, JSON.stringify(line) + '\n'); } catch (e) { console.warn('[Spaces] audit.log:', e.message); }
+    audit(req, `space_${action}`, String(userId));
+}
+
+// ── Deploys y recursos del usuario ──
+const SPACE_APP_NAME = /^container-/;
+const subdomainOf = (c) => c.Labels['deploy.subdomain'] || c.Names[0].replace('/container-', '').replace(/-backend$|-frontend$/, '');
+
+// Sus deploys (subdominios) con la memoria reservada. Los contenedores anteriores al espacio
+// no tienen etiqueta: reservan lo de un deploy normal hasta su próximo deploy.
+function userDeploys(userId, containers) {
+    const bySub = new Map();
+    for (const c of containers) {
+        if (!SPACE_APP_NAME.test(c.Names[0].slice(1)) || c.Labels['deploy.userId'] !== String(userId)) continue;
+        const sub = subdomainOf(c);
+        if (!bySub.has(sub)) bySub.set(sub, { subdomain: sub, containers: [], labeledMb: 0, unlabeled: false });
+        const d = bySub.get(sub);
+        d.containers.push(c);
+        if (c.Labels['deploy.memoryMb']) d.labeledMb += Number(c.Labels['deploy.memoryMb']) || 0;
+        else d.unlabeled = true;
+    }
+    return [...bySub.values()].map(d => ({
+        subdomain: d.subdomain,
+        containers: d.containers,
+        memoryMb: d.labeledMb || (d.unlabeled ? SPACE_DEPLOY_MB : 0),
+        limited: !d.unlabeled,
+        state: d.containers.some(c => c.State === 'running') ? 'running' : (d.containers[0]?.State || 'unknown'),
+    }));
+}
+
+/**
+ * Antes de desplegar: si el usuario tiene espacio, comprueba suspensión, deploys y RAM y devuelve
+ * la memoria que tendrá este deploy. null = usuario sin espacio (límites normales).
+ * El subdominio que se redespliega no cuenta: su contenedor se reemplaza.
+ */
+async function spaceDeployPlan(userId, subdomain, requestedMb) {
+    const space = getSpace(userId);
+    if (!space) return null;
+    if (space.suspended) throw httpError(403, 'Tu espacio está suspendido. Contacta al administrador.');
+    const deploys = userDeploys(userId, await docker.listContainers({ all: true }));
+    const current = deploys.find(d => d.subdomain === subdomain);
+    const others = deploys.filter(d => d.subdomain !== subdomain);
+    if (others.length >= space.maxDeploys) {
+        throw httpError(409, `Alcanzaste el máximo de ${space.maxDeploys} deploys de tu espacio.`);
+    }
+    const usedMb = others.reduce((s, d) => s + d.memoryMb, 0);
+    const wanted = Number(requestedMb ?? (current?.limited ? current.memoryMb : SPACE_DEPLOY_MB)) || SPACE_DEPLOY_MB;
+    const memoryMb = Math.min(Math.max(Math.round(wanted), SPACE_MIN_DEPLOY_MB), space.ramMb);
+    if (usedMb + memoryMb > space.ramMb) {
+        throw httpError(409, `RAM insuficiente: usas ${usedMb} MB de ${space.ramMb} MB. Libera un deploy o pide menos memoria.`);
+    }
+    return { space, memoryMb };
+}
+
+// HostConfig y etiquetas de un contenedor de espacio. Memory = MemorySwap: sin swap.
+// Sin Privileged: un contenedor privilegiado puede saltarse los límites y tomar el host.
+function spaceContainerLimits(memoryMb) {
+    const bytes = memoryMb * 1024 * 1024;
+    return {
+        host: {
+            Memory: bytes, MemorySwap: bytes, PidsLimit: 512, NanoCpus: 1_000_000_000,
+            SecurityOpt: ['no-new-privileges:true'], Privileged: false,
+        },
+        labels: { 'deploy.memoryMb': String(memoryMb), 'deploy.space': 'true' },
+    };
+}
+
+// RAM que usan ahora sus contenedores en marcha (cacheada 5 s para no saturar el socket)
+const spaceRamCache = new Map();   // userId → { at, bytes }
+async function spaceRamUsed(userId, deploys) {
+    const hit = spaceRamCache.get(userId);
+    if (hit && Date.now() - hit.at < 5000) return hit.bytes;
+    const running = deploys.flatMap(d => d.containers).filter(c => c.State === 'running');
+    const sizes = await Promise.all(running.map(async (c) => {
+        try {
+            const s = await withTimeout(docker.getContainer(c.Id).stats({ stream: false, 'one-shot': true }), 4000);
+            const cache = s.memory_stats?.stats?.inactive_file ?? s.memory_stats?.stats?.cache ?? 0;
+            return Math.max(0, (s.memory_stats?.usage || 0) - cache);
+        } catch { return 0; }
+    }));
+    const bytes = sizes.reduce((a, b) => a + b, 0);
+    spaceRamCache.set(userId, { at: Date.now(), bytes });
+    return bytes;
+}
+
+// Disco: su carpeta de archivos + los sitios estáticos de sus subdominios
+async function spaceDiskUsed(userId, deploys, { fresh = false } = {}) {
+    let total = await dirBytes(spaceFilesRoot(userId), { fresh });
+    for (const d of deploys) {
+        const site = path.join(STATIC_SITES_DIR, d.subdomain);
+        if (fs.existsSync(site)) total += await dirBytes(site, { fresh });
+    }
     return total;
 }
 
-// ── Descarga con enlace firmado ──
-// Va ANTES del router: el enlace lleva su propio token de corta duración, así se puede
-// abrir en una pestaña nueva o pasarse al reproductor de video sin depender de la sesión.
-app.get('/admin/files/download', async (req, res) => {
-    try {
-        const payload = jwt.verify(String(req.query.t || ''), FILE_LINK_KEY);
-        if (!ADMIN_GITHUB_IDS.includes(String(payload.sub))) throw new Error('no admin');
-        const abs = await filesPath(payload.p);
-        if (!(await fs.promises.stat(abs)).isFile()) throw new Error('no es un archivo');
+async function spaceUsage(userId, containers) {
+    const deploys = userDeploys(userId, containers || await docker.listContainers({ all: true }));
+    const [ramUsedBytes, diskBytes] = await Promise.all([spaceRamUsed(userId, deploys), spaceDiskUsed(userId, deploys)]);
+    return {
+        deploys: deploys.length,
+        ramReservedMb: deploys.reduce((s, d) => s + d.memoryMb, 0),
+        ramUsedBytes,
+        diskBytes,
+        list: deploys,
+    };
+}
 
-        const name = path.basename(abs);
-        const ext = path.extname(name).slice(1).toLowerCase();
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (payload.i === 1 && FILE_INLINE_TYPES[ext]) {
-            res.setHeader('Content-Type', FILE_INLINE_TYPES[ext]);
-            res.setHeader('Content-Disposition', 'inline');
-            // Defensa extra: aunque el tipo sea "seguro", la respuesta no puede ejecutar scripts
-            if (ext !== 'pdf') res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
-        } else {
-            res.attachment(name);
+// Contenedores que corren por un subdominio: la app y, si la tiene, su base de datos
+const deployContainerNames = (sub) => [`/container-${sub}`, `/container-${sub}-backend`, `/container-${sub}-frontend`, `/db-${sub}`, `/adminer-${sub}`];
+
+// Suspender: se detienen y no vuelven a arrancar solos (ni al reiniciar Docker) hasta reanudar
+async function setUserContainersRunning(userId, running) {
+    const containers = await docker.listContainers({ all: true });
+    const subs = userDeploys(userId, containers).map(d => d.subdomain);
+    let changed = 0;
+    for (const sub of subs) {
+        for (const c of containers.filter(x => x.Names.some(n => deployContainerNames(sub).includes(n)))) {
+            const ct = docker.getContainer(c.Id);
+            try {
+                await ct.update({ RestartPolicy: { Name: running ? 'always' : 'no' } });
+                if (!running && c.State === 'running') { await ct.stop({ t: 10 }); changed++; }
+            } catch (e) {
+                console.warn(`[Spaces] ${c.Names[0]}: ${e.message}`);
+            }
         }
-        // sendFile soporta peticiones Range: se puede avanzar en videos y retomar descargas
-        res.sendFile(abs, { dotfiles: 'allow' }, (err) => {
-            if (err && !res.headersSent) res.status(err.status || 500).end();
-        });
-    } catch {
-        res.status(404).json({ error: 'Not found' });
+    }
+    return changed;
+}
+
+// ── Búsqueda de usuarios ──
+async function githubUserByLogin(login, token) {
+    const r = await fetch(`https://api.github.com/users/${encodeURIComponent(login)}`, {
+        headers: { 'User-Agent': 'StarDest', Accept: 'application/vnd.github+json', ...(token ? { Authorization: `token ${token}` } : {}) },
+        signal: AbortSignal.timeout(8000),
+    });
+    if (r.status === 404) return null;
+    if (!r.ok) throw httpError(502, `GitHub respondió ${r.status}; intenta de nuevo en un momento`);
+    const u = await r.json();
+    return { userId: String(u.id), provider: 'github', login: u.login, name: u.name || u.login, email: u.email || null, avatar: u.avatar_url || null };
+}
+
+function registryMatches(q) {
+    const users = readJsonFile(SPACE_USERS_FILE);
+    const spaces = listSpaces();
+    return Object.entries(users)
+        .filter(([, u]) => !q || [u.login, u.email, u.name].some(v => v && String(v).toLowerCase().includes(q)))
+        .sort((a, b) => String(b[1].lastLogin || '').localeCompare(String(a[1].lastLogin || '')))
+        .slice(0, 20)
+        .map(([id, u]) => ({ userId: id, provider: u.provider, login: u.login, email: u.email, name: u.name, avatar: u.avatar, lastLogin: u.lastLogin, hasSpace: !!spaces[id] }));
+}
+
+// Lo que escribió el admin → usuario. Primero el registro (ID, nickname o correo exactos);
+// si no está, se busca el nickname en GitHub (preasignar a alguien que nunca ha entrado).
+async function resolveSpaceUser(identifier, adminId) {
+    const raw = String(identifier || '').trim();
+    if (!raw || raw.length > 254) throw httpError(400, 'Escribe un nickname de GitHub o un correo');
+    const users = readJsonFile(SPACE_USERS_FILE);
+    if (users[raw]) return { userId: raw, ...users[raw] };
+    const lower = raw.toLowerCase();
+    const found = Object.entries(users).find(([, u]) => (u.login && u.login.toLowerCase() === lower) || (u.email && u.email.toLowerCase() === lower));
+    if (found) return { userId: found[0], ...found[1] };
+    if (raw.includes('@')) throw httpError(404, `Nadie con el correo ${raw} ha entrado a StarDest. Búscalo por su nickname de GitHub.`);
+    if (!GITHUB_LOGIN_RE.test(raw)) throw httpError(400, 'Nickname de GitHub inválido');
+    const gh = await githubUserByLogin(raw, getUserToken(adminId));
+    if (!gh) throw httpError(404, `No existe un usuario de GitHub con el nickname "${raw}"`);
+    // Al registro, para que aparezca con su avatar aunque todavía no haya entrado
+    users[gh.userId] = { provider: 'github', login: gh.login, email: gh.email, name: gh.name, avatar: gh.avatar, lastLogin: users[gh.userId]?.lastLogin || null };
+    writeJsonFile(SPACE_USERS_FILE, users);
+    return gh;
+}
+
+// ── Rate limit de estas rutas (las de archivos mandan muchos trozos seguidos) ──
+const spacesLimiter = rateLimit({
+    windowMs: 60 * 1000, max: 300,
+    keyGenerator: (req) => {
+        const u = getRequestUser(req);
+        return u?.id ? `u:${u.id}` : ipKeyGenerator(req.headers['cf-connecting-ip'] || req.ip);
+    },
+    standardHeaders: true, legacyHeaders: false,
+    message: { error: 'Demasiadas peticiones, espera un minuto' },
+});
+
+// ── API del admin (Console: GitHub admin + TOTP) ──
+app.use('/admin/spaces', spacesLimiter);
+
+const publicSpace = (s) => ({
+    userId: s.userId, provider: s.provider, login: s.login, email: s.email,
+    enabled: s.enabled, suspended: s.suspended, ramMb: s.ramMb, diskMb: s.diskMb, maxDeploys: s.maxDeploys,
+    note: s.note || '', createdAt: s.createdAt, createdBy: s.createdBy, suspendedAt: s.suspendedAt || null,
+});
+
+app.get('/admin/spaces', ...adminOnly, async (req, res) => {
+    try {
+        const containers = await docker.listContainers({ all: true });
+        const users = readJsonFile(SPACE_USERS_FILE);
+        const spaces = Object.values(listSpaces());
+        const rows = await Promise.all(spaces.map(async (s) => {
+            const usage = await spaceUsage(s.userId, containers);
+            const u = users[s.userId] || {};
+            return {
+                ...publicSpace(s),
+                name: u.name || null, avatar: u.avatar || null, lastLogin: u.lastLogin || null,
+                usage: { deploys: usage.deploys, ramReservedMb: usage.ramReservedMb, ramUsedBytes: usage.ramUsedBytes, diskBytes: usage.diskBytes },
+            };
+        }));
+        rows.sort((a, b) => String(a.login || a.userId).localeCompare(String(b.login || b.userId)));
+        res.json({ spaces: rows, defaults: SPACE_DEFAULTS, ranges: SPACE_RANGES });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
     }
 });
 
-// ── Router: sesión de GitHub + ID de admin, sin TOTP ──
-const filesRouter = express.Router();
-filesRouter.use(requireAdmin);
-app.use('/admin/files', filesRouter);
-
-// Listar una carpeta
-filesRouter.get('/list', filesHandler(async (req, res) => {
-    const rel = String(req.query.path || '');
-    const dir = await filesDir(rel);
-    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    const items = [];
-    for (const e of entries.slice(0, 5000)) {
-        if (e.isSymbolicLink() || (!e.isFile() && !e.isDirectory())) continue;
-        const st = await fs.promises.stat(path.join(dir, e.name)).catch(() => null);
-        if (!st) continue;
-        items.push({
-            name: e.name,
-            type: e.isDirectory() ? 'dir' : 'file',
-            size: e.isDirectory() ? null : st.size,
-            modified: st.mtime.toISOString(),
-            previewable: e.isFile() && !!FILE_INLINE_TYPES[path.extname(e.name).slice(1).toLowerCase()],
-        });
-    }
-    res.json({ path: rel, items, truncated: entries.length > 5000 });
-}));
-
-// Espacio: disco del servidor y lo que ocupa esta carpeta
-filesRouter.get('/usage', filesHandler(async (req, res) => {
-    res.json({ disk: await filesDisk(), filesBytes: await filesFolderBytes(), reserve: FILE_MIN_FREE_BYTES });
-}));
-
-// Crear carpeta
-filesRouter.post('/mkdir', filesHandler(async (req, res) => {
-    const name = validFileName(req.body?.name);
-    if (!name) throw httpError(400, 'Nombre inválido');
-    const parent = await filesDir(String(req.body?.path || ''));
-    const target = path.join(parent, name);
-    try {
-        await fs.promises.mkdir(target);
-    } catch (e) {
-        if (e.code === 'EEXIST') throw httpError(409, 'Ya existe un elemento con ese nombre');
-        throw e;
-    }
-    audit(req, 'files_mkdir', path.relative(FILES_ROOT, target));
-    res.status(201).json({ ok: true });
-}));
-
-// Renombrar o mover: "to" es la ruta completa de destino, incluido el nombre final
-filesRouter.post('/move', filesHandler(async (req, res) => {
-    const fromRel = String(req.body?.from || '');
-    const toParts = String(req.body?.to || '').split('/').filter(Boolean);
-    if (!fromRel.split('/').filter(Boolean).length) throw httpError(400, 'No se puede mover la carpeta raíz');
-    const newName = validFileName(toParts[toParts.length - 1]);
-    if (!newName) throw httpError(400, 'Nombre inválido');
-
-    const from = await filesPath(fromRel);
-    const toParent = await filesDir(toParts.slice(0, -1).join('/'));
-    const to = path.join(toParent, newName);
-
-    if (to === from) return res.json({ ok: true });
-    if (to.startsWith(from + path.sep)) throw httpError(400, 'No puedes mover una carpeta dentro de sí misma');
-    if (await filesExists(to)) throw httpError(409, 'Ya existe un elemento con ese nombre');
-
-    await fs.promises.rename(from, to);
-    audit(req, 'files_move', `${fromRel} -> ${path.relative(FILES_ROOT, to)}`);
-    res.json({ ok: true });
-}));
-
-// Eliminar archivos y carpetas (las carpetas con todo su contenido)
-filesRouter.post('/delete', filesHandler(async (req, res) => {
-    const paths = Array.isArray(req.body?.paths) ? req.body.paths.slice(0, 500) : [];
-    if (!paths.length) throw httpError(400, 'Nada que eliminar');
-    let removed = 0;
-    for (const rel of paths.map(String)) {
-        if (!rel.split('/').filter(Boolean).length) continue;       // nunca la carpeta raíz
+app.get('/admin/spaces/search', ...adminOnly, async (req, res) => {
+    const q = String(req.query.q || '').trim().toLowerCase().slice(0, 100);
+    const users = registryMatches(q);
+    let github = null;
+    if (req.query.github === '1') {
+        if (!GITHUB_LOGIN_RE.test(q)) return res.status(400).json({ error: 'Nickname de GitHub inválido' });
         try {
-            await fs.promises.rm(await filesPath(rel), { recursive: true });
-            removed++;
-            audit(req, 'files_delete', rel);
+            github = await githubUserByLogin(q, getUserToken(req.adminUser.id));
         } catch (e) {
-            if (e.status !== 404) throw e;
+            return res.status(e.status || 502).json({ error: e.message });
         }
+        if (github) github.hasSpace = !!listSpaces()[github.userId];
     }
-    filesUsageCache.at = 0;
-    res.json({ ok: true, removed });
-}));
+    res.json({ users, github, githubSearched: req.query.github === '1' });
+});
 
-// Enlace firmado para abrir o descargar un archivo
-filesRouter.post('/link', filesHandler(async (req, res) => {
-    const rel = String(req.body?.path || '');
-    const abs = await filesPath(rel);
-    if (!(await fs.promises.stat(abs)).isFile()) throw httpError(400, 'No es un archivo');
-    const ext = path.extname(abs).slice(1).toLowerCase();
-    const inline = req.body?.inline === true && !!FILE_INLINE_TYPES[ext];
-    const token = jwt.sign(
-        { sub: String(req.adminUser.id), p: rel, i: inline ? 1 : 0 },
-        FILE_LINK_KEY,
-        { expiresIn: inline ? '4h' : '2m' },
-    );
-    res.json({ url: `/api/admin/files/download?t=${encodeURIComponent(token)}` });
-}));
-
-// ── Editor de texto ──
-const FILE_EDIT_MAX = 2 * 1024 * 1024;  // más que esto no es cómodo de editar en el navegador
-
-// Leer un archivo de texto. Se rechaza si es binario o no es UTF-8 válido: guardarlo lo corrompería.
-filesRouter.get('/content', filesHandler(async (req, res) => {
-    const abs = await filesPath(String(req.query.path || ''));
-    const st = await fs.promises.stat(abs);
-    if (!st.isFile()) throw httpError(400, 'No es un archivo');
-    if (st.size > FILE_EDIT_MAX) throw httpError(413, `Solo se pueden editar archivos de hasta ${FILE_EDIT_MAX / 1024 ** 2} MB`);
-    const buf = await fs.promises.readFile(abs);
-    const text = buf.toString('utf8');
-    if (buf.subarray(0, 8000).includes(0) || !Buffer.from(text, 'utf8').equals(buf)) {
-        throw httpError(415, 'El archivo no es texto UTF-8');
+app.post('/admin/spaces', ...adminOnly, async (req, res) => {
+    try {
+        const { values, error } = parseSpaceLimits(req.body);
+        if (error) return res.status(400).json({ error });
+        const user = await resolveSpaceUser(req.body?.identifier, req.adminUser.id);
+        if (listSpaces()[user.userId]) return res.status(409).json({ error: `${user.login || user.email || user.userId} ya tiene un espacio` });
+        const space = createSpace({
+            userId: String(user.userId),
+            provider: user.provider || 'github',
+            login: user.login || null,
+            email: user.email || null,
+            enabled: true,
+            suspended: false,
+            ramMb: values.ramMb, diskMb: values.diskMb, maxDeploys: values.maxDeploys,
+            note: values.note || '',
+            createdAt: new Date().toISOString(),
+            createdBy: req.adminUser.username || String(req.adminUser.id),
+        });
+        spaceAudit(req, 'create', space.userId, { login: space.login, ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys });
+        res.status(201).json({ space: publicSpace(space) });
+    } catch (e) {
+        res.status(e.status || 500).json({ error: e.message });
     }
-    res.json({ content: text, modified: String(st.mtimeMs) });
-}));
+});
 
-// Guardar (o crear con ?create=1). ?expected= es el "modified" que se leyó: si el archivo cambió
-// mientras tanto responde 409 en lugar de pisar los cambios de otro. El cuerpo va como texto plano
-// porque el JSON global tiene límite de 1 MB.
-filesRouter.put('/content',
-    express.text({ type: 'text/plain', limit: FILE_EDIT_MAX + 1024 }),
-    filesHandler(async (req, res) => {
-        const rel = String(req.query.path || '');
-        const create = req.query.create === '1';
-        if (typeof req.body !== 'string') throw httpError(400, 'Contenido inválido');
-        if (Buffer.byteLength(req.body) > FILE_EDIT_MAX) throw httpError(413, 'El contenido es demasiado grande');
+app.put('/admin/spaces/:userId', ...adminOnly, (req, res) => {
+    const current = listSpaces()[req.params.userId];
+    if (!current) return res.status(404).json({ error: 'Ese usuario no tiene espacio' });
+    const { values, error } = parseSpaceLimits(req.body, current);
+    if (error) return res.status(400).json({ error });
+    const space = updateSpace(req.params.userId, values);
+    spaceAudit(req, 'update', space.userId, { ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys });
+    res.json({ space: publicSpace(space) });
+});
 
-        let abs;
-        if (create) {
-            const parts = rel.split('/').filter(Boolean);
-            const name = validFileName(parts.pop());
-            if (!name) throw httpError(400, 'Nombre inválido');
-            abs = path.join(await filesDir(parts.join('/')), name);
-            if (await filesExists(abs)) throw httpError(409, 'Ya existe un elemento con ese nombre');
-        } else {
-            abs = await filesPath(rel);
-            const st = await fs.promises.stat(abs);
-            if (!st.isFile()) throw httpError(400, 'No es un archivo');
-            if (req.query.expected && String(st.mtimeMs) !== String(req.query.expected)) {
-                return res.status(409).json({ error: 'El archivo cambió desde que lo abriste', conflict: true });
-            }
+app.post('/admin/spaces/:userId/suspend', ...adminOnly, async (req, res) => {
+    if (!listSpaces()[req.params.userId]) return res.status(404).json({ error: 'Ese usuario no tiene espacio' });
+    try {
+        const space = updateSpace(req.params.userId, { suspended: true, suspendedAt: new Date().toISOString() });
+        const stopped = await setUserContainersRunning(space.userId, false);
+        spaceAudit(req, 'suspend', space.userId, { stopped });
+        res.json({ space: publicSpace(space), stopped });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Reanudar no arranca nada: el usuario inicia sus deploys desde "Mi espacio" o redespliega
+app.post('/admin/spaces/:userId/resume', ...adminOnly, async (req, res) => {
+    if (!listSpaces()[req.params.userId]) return res.status(404).json({ error: 'Ese usuario no tiene espacio' });
+    try {
+        const space = updateSpace(req.params.userId, { suspended: false, suspendedAt: null });
+        await setUserContainersRunning(space.userId, true);
+        spaceAudit(req, 'resume', space.userId);
+        res.json({ space: publicSpace(space) });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Sin purge: el usuario vuelve a los límites normales y conserva archivos y contenedores.
+// Con purge=true: se borran también sus archivos y todos sus deploys (con bases de datos).
+app.delete('/admin/spaces/:userId', ...adminOnly, async (req, res) => {
+    const space = listSpaces()[req.params.userId];
+    if (!space) return res.status(404).json({ error: 'Ese usuario no tiene espacio' });
+    const purge = req.query.purge === 'true';
+    try {
+        let removed = [];
+        if (purge) {
+            const containers = await docker.listContainers({ all: true });
+            for (const d of userDeploys(space.userId, containers)) removed.push(...await removeDeployContainers(d.subdomain, containers));
+            const root = spaceFilesRoot(space.userId);
+            spaceFiles.dropUploads(root);
+            fs.rmSync(root, { recursive: true, force: true });
+            forgetDirBytes(root);
+        } else if (space.suspended) {
+            await setUserContainersRunning(space.userId, true);   // ya no hay suspensión que mantener
         }
-
-        // Escribir aparte y renombrar: si algo falla a la mitad, el archivo original queda intacto
-        const tmp = path.join(FILES_TMP, `${crypto.randomUUID()}.edit`);
-        try {
-            await fs.promises.writeFile(tmp, req.body, 'utf8');
-            await fs.promises.rename(tmp, abs);
-        } finally {
-            await fs.promises.rm(tmp, { force: true });
-        }
-        const st = await fs.promises.stat(abs);
-        filesUsageCache.at = 0;
-        audit(req, create ? 'files_create' : 'files_edit', path.relative(FILES_ROOT, abs));
-        res.json({ ok: true, modified: String(st.mtimeMs), size: st.size });
-    }));
-
-// ── Subida por trozos (Cloudflare rechaza peticiones de más de 100 MB) ──
-const fileUploads = new Map();  // uploadId → { tmp, dir, name, size, received, last }
-
-filesRouter.post('/upload/init', filesHandler(async (req, res) => {
-    const name = validFileName(req.body?.name);
-    if (!name) throw httpError(400, 'Nombre de archivo inválido');
-    const size = Number(req.body?.size);
-    if (!Number.isSafeInteger(size) || size < 0) throw httpError(400, 'Tamaño inválido');
-    if (size > FILE_MAX_BYTES) throw httpError(413, `El límite por archivo es ${FILE_MAX_BYTES / 1024 ** 3} GB`);
-    if (fileUploads.size >= 20) throw httpError(429, 'Demasiadas subidas en curso');
-
-    const dir = await filesDir(String(req.body?.path || ''));
-    const { free } = await filesDisk();
-    if (free - size < FILE_MIN_FREE_BYTES) {
-        throw httpError(507, 'No hay espacio suficiente: se reservan 5 GB libres para el servidor');
+        deleteSpace(space.userId);
+        spaceAudit(req, purge ? 'delete_purge' : 'delete', space.userId, { removedContainers: removed.length });
+        res.json({ ok: true, purged: purge, removedContainers: removed.length });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
     }
+});
 
-    const id = crypto.randomUUID();
-    const tmp = path.join(FILES_TMP, `${id}.part`);
-    await fs.promises.writeFile(tmp, '');
-    fileUploads.set(id, { tmp, dir, name, size, received: 0, last: Date.now() });
-    res.json({ uploadId: id });
-}));
+// ── API del usuario (su sesión normal, solo su propio espacio) ──
+app.use('/space', spacesLimiter);
 
-// Un trozo. Se escribe en su posición exacta, así que reintentar un trozo es seguro.
-filesRouter.put('/upload/:id',
-    express.raw({ type: 'application/octet-stream', limit: FILE_CHUNK_MAX }),
-    filesHandler(async (req, res) => {
-        const up = fileUploads.get(req.params.id);
-        if (!up) throw httpError(404, 'La subida expiró o el panel se reinició. Vuelve a subir el archivo.');
-        const offset = Number(req.query.offset);
-        const chunk = req.body;
-        if (!Number.isSafeInteger(offset) || offset < 0) throw httpError(400, 'Offset inválido');
-        if (!Buffer.isBuffer(chunk) || chunk.length === 0) throw httpError(400, 'Trozo vacío');
-        if (offset > up.received) return res.status(409).json({ error: 'Trozo fuera de orden', received: up.received });
-        if (offset + chunk.length > up.size) throw httpError(400, 'El trozo excede el tamaño declarado');
-
-        const fh = await fs.promises.open(up.tmp, 'r+');
-        try {
-            await fh.write(chunk, 0, chunk.length, offset);
-        } finally {
-            await fh.close();
-        }
-        up.received = Math.max(up.received, offset + chunk.length);
-        up.last = Date.now();
-        res.json({ received: up.received });
-    }));
-
-// Terminar: mueve el archivo a su carpeta (si ya existe uno igual, agrega " (1)")
-filesRouter.post('/upload/:id/complete', filesHandler(async (req, res) => {
-    const up = fileUploads.get(req.params.id);
-    if (!up) throw httpError(404, 'La subida expiró o el panel se reinició.');
-    if (up.received !== up.size) throw httpError(400, `Faltan datos: ${up.received} de ${up.size} bytes`);
-    const dest = await uniqueFilePath(up.dir, up.name);
-    await fs.promises.rename(up.tmp, dest);
-    fileUploads.delete(req.params.id);
-    filesUsageCache.at = 0;
-    audit(req, 'files_upload', path.relative(FILES_ROOT, dest));
-    res.json({ ok: true, name: path.basename(dest) });
-}));
-
-// Cancelar
-filesRouter.delete('/upload/:id', filesHandler(async (req, res) => {
-    const up = fileUploads.get(req.params.id);
-    if (up) {
-        fileUploads.delete(req.params.id);
-        await fs.promises.rm(up.tmp, { force: true });
+app.get('/space', requireAuth, async (req, res) => {
+    const space = getSpace(req.user.id);
+    if (!space) return res.status(404).json({ error: 'No tienes un espacio' });
+    try {
+        const usage = await spaceUsage(space.userId);
+        // ¿Alguno lo mató Docker por pasarse de memoria?
+        const deploys = await Promise.all(usage.list.map(async (d) => ({
+            subdomain: d.subdomain,
+            memoryMb: d.memoryMb,
+            limited: d.limited,
+            state: d.state,
+            oomKilled: d.state !== 'running' && (await Promise.all(d.containers.map(c => containerOomKilled(c.Id)))).some(Boolean),
+        })));
+        res.set('Cache-Control', 'no-store');
+        res.json({
+            space: { ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys, suspended: !!space.suspended, createdAt: space.createdAt },
+            usage: { deploys: usage.deploys, ramReservedMb: usage.ramReservedMb, ramUsedBytes: usage.ramUsedBytes, diskBytes: usage.diskBytes },
+            deploys,
+            defaults: { memoryMb: SPACE_DEPLOY_MB, minMemoryMb: SPACE_MIN_DEPLOY_MB },
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
     }
-    res.json({ ok: true });
-}));
+});
 
-// Subidas abandonadas: se borran a las 6 horas sin actividad
-setInterval(() => {
-    const now = Date.now();
-    for (const [id, up] of fileUploads) {
-        if (now - up.last > 6 * 3600 * 1000) {
-            fileUploads.delete(id);
-            fs.promises.rm(up.tmp, { force: true }).catch(() => {});
+// Iniciar un deploy propio detenido (tras una suspensión, por ejemplo)
+app.post('/space/deploys/:subdomain/start', requireAuth, async (req, res) => {
+    const space = getSpace(req.user.id);
+    if (!space) return res.status(404).json({ error: 'No tienes un espacio' });
+    if (space.suspended) return res.status(403).json({ error: 'Tu espacio está suspendido. Contacta al administrador.' });
+    try {
+        const containers = await docker.listContainers({ all: true });
+        const d = userDeploys(space.userId, containers).find(x => x.subdomain === req.params.subdomain);
+        if (!d) return res.status(404).json({ error: 'Deploy no encontrado' });
+        let started = 0;
+        for (const c of containers.filter(x => x.Names.some(n => deployContainerNames(d.subdomain).includes(n)))) {
+            if (c.State === 'running') continue;
+            await docker.getContainer(c.Id).start();
+            started++;
         }
+        res.json({ ok: true, started });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
     }
-}, 10 * 60 * 1000).unref();
+});
+
+// Gestor de archivos propio: la misma lógica que Archivos, con la carpeta y la cuota del usuario
+function requireSpaceFiles(req, res, next) {
+    const user = getRequestUser(req);
+    const space = user && getSpace(user.id);
+    if (!space) return res.status(404).json({ error: 'No tienes un espacio' });
+    req.user = user;
+    req.space = space;
+    req.spaceRoot = spaceFilesRoot(space.userId);
+    try { fs.mkdirSync(req.spaceRoot, { recursive: true }); } catch { /* lo reporta la operación */ }
+    next();
+}
+
+async function reserveSpaceDisk(req, bytes, { fresh = false } = {}) {
+    const deploys = userDeploys(req.space.userId, await docker.listContainers({ all: true }));
+    const used = await spaceDiskUsed(req.space.userId, deploys, { fresh });
+    const limit = req.space.diskMb * 1024 * 1024;
+    if (used + bytes > limit) {
+        throw httpError(413, `Sin espacio: usas ${Math.ceil(used / 1024 / 1024)} MB de ${req.space.diskMb} MB`);
+    }
+    // El disco real del servidor también tiene que alcanzar
+    const { free } = await filesDisk(req.spaceRoot);
+    if (free - bytes < FILE_MIN_FREE_BYTES) throw httpError(507, 'El servidor no tiene espacio libre ahora. Avísale al administrador.');
+}
+
+const spaceFiles = createFilesRouter({
+    kind: 'space',
+    root: (req) => req.spaceRoot,
+    tmpDir: SPACE_TMP_DIR,
+    maxFileBytes: (req) => req.space.diskMb * 1024 * 1024,
+    maxUploads: () => 5,
+    reserve: reserveSpaceDisk,
+    usage: async (req) => {
+        const deploys = userDeploys(req.space.userId, await docker.listContainers({ all: true }));
+        const used = await spaceDiskUsed(req.space.userId, deploys);
+        return { quota: { used, limit: req.space.diskMb * 1024 * 1024 }, filesBytes: await dirBytes(req.spaceRoot) };
+    },
+    linkSub: (req) => req.space.userId,
+    rootForLink: async (sub) => (getSpace(sub) ? spaceFilesRoot(sub) : null),
+    downloadPath: '/api/space/files/download',
+    audit: () => {},   // solo se auditan las acciones del admin; nunca el contenido
+});
+app.get('/space/files/download', spaceFiles.download);
+app.use('/space/files', requireSpaceFiles, spaceFiles.router);
+
+// State.OOMKilled solo sale en inspect (listContainers no lo trae). Cacheado 10 s.
+const oomCache = new Map();
+async function containerOomKilled(id) {
+    const hit = oomCache.get(id);
+    if (hit && Date.now() - hit.at < 10000) return hit.v;
+    let v = false;
+    try { v = !!(await docker.getContainer(id).inspect()).State?.OOMKilled; } catch { v = false; }
+    oomCache.set(id, { at: Date.now(), v });
+    return v;
+}
 
 app.listen(4000, () => {
     console.log("StarDest en puerto 4000");

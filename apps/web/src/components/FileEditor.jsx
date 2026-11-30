@@ -32,9 +32,9 @@ const CSS = `
 `;
 
 /**
- * Props: path (ruta relativa del archivo), api (helper JSON del gestor), onClose(saved:boolean)
+ * Props: path (ruta relativa del archivo), api (helper JSON del gestor), base ('/admin/files' o '/space/files'), onClose(saved:boolean)
  */
-export default function FileEditor({ path, api, onClose }) {
+export default function FileEditor({ path, api, base = '/admin/files', onClose }) {
   const name = path.split('/').pop();
   const [state, setState] = useState({ loading: true, error: '' });
   const [text, setText] = useState('');
@@ -52,7 +52,7 @@ export default function FileEditor({ path, api, onClose }) {
 
   useEffect(() => {
     let alive = true;
-    api(`/admin/files/content?path=${encodeURIComponent(path)}`)
+    api(`${base}/content?path=${encodeURIComponent(path)}`)
       .then((d) => {
         if (!alive) return;
         setText(d.content); setSaved(d.content); setModified(d.modified);
@@ -61,7 +61,7 @@ export default function FileEditor({ path, api, onClose }) {
       })
       .catch((e) => { if (alive) setState({ loading: false, error: e.message }); });
     return () => { alive = false; };
-  }, [path, api]);
+  }, [path, api, base]);
 
   // Avisar si se cierra la pestaña con cambios sin guardar
   useEffect(() => {
@@ -83,7 +83,7 @@ export default function FileEditor({ path, api, onClose }) {
     const content = text;
     try {
       const qs = `path=${encodeURIComponent(path)}${!force && modified ? `&expected=${encodeURIComponent(modified)}` : ''}`;
-      const res = await fetch(`/api/admin/files/content?${qs}`, {
+      const res = await fetch(`/api${base}/content?${qs}`, {
         method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: content,
       });
       const d = await res.json().catch(() => ({}));

@@ -7,6 +7,7 @@ import Dashboard from './pages/Dashboard';
 import Console from './pages/Console';
 import Board from './pages/Board';
 import Files from './pages/Files';
+import MySpace from './pages/MySpace';
 import { useAuth } from './hooks/useAuth';
 import BrandMark from './components/BrandMark';
 
@@ -602,6 +603,7 @@ function App() {
           <Route path="/board"     element={<Board />} />
           <Route path="/board/:id" element={<Board />} />
           <Route path="/files"     element={<Files />} />
+          <Route path="/space"     element={<MySpace />} />
         </Routes>
       </div>
     </>

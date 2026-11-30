@@ -4,68 +4,8 @@ import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import VideoBackground from '../components/VideoBackground';
-
-/* ─── API ─── */
-// La sesión de StarDest va en la cookie httpOnly auth_token (credentials: 'include');
-// la sesión de consola (TOTP) va aparte en el header X-Admin-Token.
-class TotpRequired extends Error {}
-
-async function adminFetch(path, options = {}) {
-  const res = await fetch(`/api/admin${path}`, {
-    ...options,
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Admin-Token': sessionStorage.getItem('admin_token') || '',
-      ...(options.headers || {}),
-    },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && data.code === 'TOTP_REQUIRED') {
-    sessionStorage.removeItem('admin_token');
-    throw new TotpRequired();
-  }
-  if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
-  return data;
-}
-
-async function adminAction(path, options, onLocked) {
-  try {
-    return await adminFetch(path, options);
-  } catch (e) {
-    if (e instanceof TotpRequired) onLocked();
-    else alert(e.message);
-    return null;
-  }
-}
-
-function useAdminData(path, onLocked, intervalMs = 0) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
-  const [reloadKey, setReloadKey] = useState(0);
-  useEffect(() => {
-    let cancelled = false;
-    const run = () => adminFetch(path)
-      .then((next) => {
-        if (cancelled) return;
-        setData(next);
-        setError('');
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        if (e instanceof TotpRequired) onLocked();
-        else setError(e.message);
-      });
-    run();
-    const t = intervalMs ? setInterval(run, intervalMs) : null;
-    return () => {
-      cancelled = true;
-      if (t) clearInterval(t);
-    };
-  }, [path, onLocked, intervalMs, reloadKey]);
-  const reload = useCallback(() => setReloadKey(k => k + 1), []);
-  return { data, error, reload };
-}
+import SpacesTab from '../components/SpacesTab';
+import { adminAction, useAdminData } from '../lib/adminApi';
 
 /* ─── Formato ─── */
 function fmtBytes(n) {
@@ -506,6 +446,7 @@ function MaintenanceTab({ onLocked }) {
 const TABS = [
   { id: 'overview', label: 'Monitoreo' },
   { id: 'deploys', label: 'Deploys' },
+  { id: 'spaces', label: 'Espacios' },
   { id: 'activity', label: 'Actividad' },
   { id: 'maintenance', label: 'Mantenimiento' },
 ];
@@ -555,6 +496,7 @@ export default function Console() {
 
       {tab === 'overview' && <OverviewTab onLocked={onLocked} />}
       {tab === 'deploys' && <DeploysTab onLocked={onLocked} />}
+      {tab === 'spaces' && <SpacesTab onLocked={onLocked} />}
       {tab === 'activity' && <ActivityTab onLocked={onLocked} />}
       {tab === 'maintenance' && <MaintenanceTab onLocked={onLocked} />}
     </div>

@@ -42,6 +42,10 @@ export default function Deploy() {
   const [inspecting, setInspecting] = useState(false);
   const [rootDirError, setRootDirError] = useState('');
   const inspectSeq = useRef(0); // descarta respuestas de un repo/rama que ya no es el actual
+  // Espacio del usuario (si el admin le dio uno): memoria por deploy
+  const [space, setSpace] = useState(null);
+  const [memoryMb, setMemoryMb] = useState('256');
+  const [memoryError, setMemoryError] = useState('');
   // states: 'form' | 'confirm' | 'progress' | 'success' | 'error'
   const [phase, setPhase] = useState('form');
   const [errorMessage, setErrorMessage] = useState('');
@@ -82,6 +86,21 @@ export default function Deploy() {
           navigate('/login');
       }
   }, [user, loading, navigate]);
+
+  // ¿Tiene espacio? Entonces cada deploy pide su memoria (404 = plan normal, sin campo)
+  useEffect(() => {
+    if (!user) return undefined;
+    let alive = true;
+    fetch('/api/space', { credentials: 'include' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (!alive || !d) return;
+        setSpace(d);
+        setMemoryMb(String(d.defaults?.memoryMb || 256));
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [user]);
 
   const showToast = (message, type = 'info') => {
     const id = toastIdRef.current++;
@@ -198,6 +217,14 @@ export default function Deploy() {
       return;
     }
     if (!validRootDir(rootDir.trim() || '.')) { setRootDirError(d.root.invalid); return; }
+    if (space) {
+      const mb = Number(memoryMb);
+      const min = space.defaults?.minMemoryMb || 64;
+      if (!Number.isInteger(mb) || mb < min || mb > memoryLeft) {
+        setMemoryError(`${min}–${memoryLeft} MB`);
+        return;
+      }
+    }
     setPhase('confirm');
   };
 
@@ -217,10 +244,10 @@ export default function Deploy() {
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ ...formData, rootDir: rootDir.trim() || '.', ...buildEnvBody() }),
+      body: JSON.stringify({ ...formData, rootDir: rootDir.trim() || '.', ...(space ? { memoryMb: Number(memoryMb) } : {}), ...buildEnvBody() }),
     }).then(async (res) => {
-      // 400 = variables inválidas · 429 = rate limit · 503 = deploys en pausa por mantenimiento (Console)
-      if (res.status === 400 || res.status === 429 || res.status === 503) {
+      // 400 = variables inválidas · 409 = sin RAM o deploys en su espacio · 429 = rate limit · 503 = deploys en pausa (Console)
+      if (res.status === 400 || res.status === 409 || res.status === 429 || res.status === 503) {
         const data = await res.json().catch(() => ({}));
         handleDeployFail(data.details || d.error.title);
       } else if (res.status === 403) {
@@ -441,6 +468,10 @@ export default function Deploy() {
   };
 
   const parsedRepo = parseGithubUrl(formData.repoUrl);
+  // RAM que le queda en su espacio; si redespliega un subdominio suyo, la memoria de ese deploy vuelve a estar libre
+  const memoryLeft = space
+    ? space.space.ramMb - space.usage.ramReservedMb + (space.deploys.find(x => x.subdomain === formData.subdomain)?.memoryMb || 0)
+    : 0;
   const u = t.deploy.upload;
 
   // ===== DESIGN CONSTANTS (todo por tokens: ver index.css) =====
@@ -760,6 +791,34 @@ export default function Deploy() {
                   }
                 </div>
 
+                {/* Memoria (solo con espacio) */}
+                {space && (
+                  <div>
+                    <label htmlFor="memory-mb" style={{ display: 'block', fontFamily: "'Inter',sans-serif", fontSize: 13, fontWeight: 600, color: labelColor, marginBottom: 8 }}>
+                      {t.space.memory_label}
+                    </label>
+                    <input
+                      id="memory-mb"
+                      type="number"
+                      inputMode="numeric"
+                      min={space.defaults?.minMemoryMb || 64}
+                      max={memoryLeft}
+                      step={64}
+                      value={memoryMb}
+                      onChange={(e) => { setMemoryMb(e.target.value); setMemoryError(''); }}
+                      style={{
+                        width: '100%', padding: '12px 16px', background: inputBg, border: `1px solid ${memoryError ? '#ef4444' : inputBorder}`,
+                        color: inputColor, fontFamily: "'JetBrains Mono',monospace", fontSize: 14, outline: 'none', boxShadow: inputShadow,
+                        borderRadius: inputRadius, boxSizing: 'border-box',
+                      }}
+                    />
+                    <p style={{ fontSize: 13, color: memoryError ? (isDark ? '#fca5a5' : '#ef4444') : textMuted, margin: '6px 0 0', fontFamily: "'Inter',sans-serif" }}>
+                      {memoryError ? `${t.space.memory_label}: ${memoryError}` : t.space.memory_left(memoryLeft)}
+                    </p>
+                    <p style={{ fontSize: 12, color: textMuted, margin: '4px 0 0', fontFamily: "'Inter',sans-serif" }}>{t.space.memory_hint}</p>
+                  </div>
+                )}
+
                 {/* ── Variables de entorno ── */}
                 <EnvEditor rows={envRows} onChange={setEnvRows} />
 
@@ -812,6 +871,7 @@ export default function Deploy() {
                     { label: d.confirm.repo,   value: `${parsedRepo?.owner}/${parsedRepo?.repo}` },
                     { label: d.confirm.branch, value: formData.branch },
                     { label: d.confirm.root_dir, value: rootDir.trim() || '.' },
+                    ...(space ? [{ label: t.space.memory_label, value: t.space.memory(Number(memoryMb)) }] : []),
                     { label: d.confirm.url,    value: `https://${formData.subdomain}.stardest.com`, accent: true },
                   ].map(({ label, value, accent }) => (
                     <div key={label} style={{

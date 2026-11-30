@@ -296,6 +296,7 @@ export default function Dashboard() {
     const t = useTranslation();
     const dash = t.dashboard;
     const [deploys, setDeploys]   = useState([]);
+    const [hasSpace, setHasSpace] = useState(false);   // "Mi espacio" solo si el admin le dio uno
     const [loading, setLoading]   = useState(true);
     const [deleting, setDeleting] = useState(null);
     const [redeploying, setRedeploying] = useState({});
@@ -331,6 +332,9 @@ export default function Dashboard() {
             })
             .catch(console.error)
             .finally(() => setLoading(false));
+        fetch('/api/space', { credentials: 'include' })
+            .then(r => setHasSpace(r.ok))
+            .catch(() => setHasSpace(false));
     }, [user]);
 
     async function handleDelete(subdomain) {
@@ -435,16 +439,30 @@ export default function Dashboard() {
                         {String(deploys.length).padStart(2, '0')} — {deploys.length !== 1 ? dash.projects_many : dash.projects_one}
                     </p>
                 </div>
-                <Link
-                    to="/deploy"
-                    className="px-btn"
-                    style={{
-                        textDecoration: 'none',
-                        display: 'inline-flex', alignItems: 'center',
-                    }}
-                >
-                    {dash.new_deploy}
-                </Link>
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    {hasSpace && (
+                        <Link
+                            to="/space"
+                            style={{
+                                textDecoration: 'none', display: 'inline-flex', alignItems: 'center',
+                                padding: '10px 20px', borderRadius: 999, fontWeight: 600, fontSize: 14,
+                                border: '1px solid var(--px-glass-border)', background: 'var(--px-glass-bg)', color: 'var(--px-white)',
+                            }}
+                        >
+                            {t.space.button}
+                        </Link>
+                    )}
+                    <Link
+                        to="/deploy"
+                        className="px-btn"
+                        style={{
+                            textDecoration: 'none',
+                            display: 'inline-flex', alignItems: 'center',
+                        }}
+                    >
+                        {dash.new_deploy}
+                    </Link>
+                </div>
             </div>
             <span className="swiss-line" style={{ marginBottom: 40 }} />
 
@@ -482,7 +500,8 @@ export default function Dashboard() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 {deploys.map((deploy, idx) => {
                     const s = STATUS_COLOR[deploy.status] || STATUS_COLOR.exited;
-                    const statusLabel = dash.status[deploy.status] || dash.status.exited;
+                    // Docker lo mató por pasarse de la memoria de su espacio
+                    const statusLabel = deploy.oomKilled ? t.space.oom(deploy.memoryMb) : (dash.status[deploy.status] || dash.status.exited);
                     const url = `https://${deploy.subdomain}.stardest.com`;
                     return (
                         <div
