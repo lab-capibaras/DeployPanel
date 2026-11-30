@@ -248,8 +248,6 @@ const es = {
     projects_one: 'proyecto activo',
     projects_many:'proyectos activos',
     new_deploy:   '+ Nuevo Deploy',
-    limit_reached:  '· Límite alcanzado',
-    limit_hint:     'Elimina un proyecto para crear uno nuevo',
     empty:        'No tienes deploys aún',
     create_first: 'Crear tu primer deploy →',
     unknown_date: 'Fecha desconocida',

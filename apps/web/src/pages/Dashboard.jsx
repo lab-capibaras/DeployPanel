@@ -9,9 +9,6 @@ import VideoBackground from '../components/VideoBackground';
 import WebhookInstructions from '../components/WebhookInstructions';
 import EnvModal from '../components/EnvModal';
 
-// Debe coincidir con MAX_DEPLOYS_PER_USER en apps/builder/index.js
-const MAX_DEPLOYS_PER_USER = 5;
-
 function timeAgo(dateStr, dash) {
     if (!dateStr || dateStr === 'unknown') return dash.unknown_date;
     const diff = Date.now() - new Date(dateStr).getTime();
@@ -435,10 +432,7 @@ export default function Dashboard() {
                         {dash.title}
                     </h1>
                     <p style={{ fontSize: 15, color: 'var(--px-muted)', margin: '10px 0 0' }}>
-                        {String(deploys.length).padStart(2, '0')} / {MAX_DEPLOYS_PER_USER} — {deploys.length !== 1 ? dash.projects_many : dash.projects_one}
-                        {deploys.length >= MAX_DEPLOYS_PER_USER && (
-                            <span style={{ color: 'var(--px-red)', marginLeft: 8 }}>{dash.limit_reached}</span>
-                        )}
+                        {String(deploys.length).padStart(2, '0')} — {deploys.length !== 1 ? dash.projects_many : dash.projects_one}
                     </p>
                 </div>
                 <Link
@@ -447,11 +441,7 @@ export default function Dashboard() {
                     style={{
                         textDecoration: 'none',
                         display: 'inline-flex', alignItems: 'center',
-                        opacity: deploys.length >= MAX_DEPLOYS_PER_USER ? 0.4 : 1,
-                        pointerEvents: deploys.length >= MAX_DEPLOYS_PER_USER ? 'none' : 'auto',
-                        cursor: deploys.length >= MAX_DEPLOYS_PER_USER ? 'not-allowed' : 'pointer',
                     }}
-                    title={deploys.length >= MAX_DEPLOYS_PER_USER ? dash.limit_hint : ''}
                 >
                     {dash.new_deploy}
                 </Link>

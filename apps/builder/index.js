@@ -709,7 +709,7 @@ async function provisionDatabase(subdomain, dbType, repoPath) {
 // ==========================================
 // --- DETECCIÓN DE PUERTO ---
 // ==========================================
-function detectPort(repoPath) {
+function detectPort(repoPath, compose = null) {
     // 1. Dockerfile EXPOSE / ENV PORT
     const dockerfilePath = path.join(repoPath, 'Dockerfile');
     if (fs.existsSync(dockerfilePath)) {
@@ -765,13 +765,19 @@ function detectPort(repoPath) {
         }
     }
 
-    // 5. docker-compose.yml ports mapping
-    const composePath = path.join(repoPath, 'docker-compose.yml');
-    if (fs.existsSync(composePath)) {
-        const portsMatch = fs.readFileSync(composePath, 'utf8').match(/["']?(\d+):(\d+)["']?/);
-        if (portsMatch) {
-            console.log(`[Port] Detectado en docker-compose.yml: ${portsMatch[2]}`);
-            return portsMatch[2];
+    // 5. ports del compose — el ya validado por readRepoCompose (si no sirve, no se lee).
+    //    Primer mapeo "host:contenedor" de un servicio que no sea BD/infra.
+    if (compose) {
+        for (const [name, svc] of Object.entries(compose.services)) {
+            if (isInfraService(name, svc) || !Array.isArray(svc.ports)) continue;
+            for (const p of svc.ports) {
+                const target = typeof p === 'object' && p ? p.target
+                    : String(p).includes(':') ? String(p).split(':').pop().split('/')[0] : null;
+                if (target && /^\d+$/.test(String(target))) {
+                    console.log(`[Port] Detectado en el compose (servicio ${name}): ${target}`);
+                    return String(target);
+                }
+            }
         }
     }
 
@@ -783,21 +789,74 @@ function detectPort(repoPath) {
 // ==========================================
 const yaml = require('js-yaml');
 
-function parseDockerCompose(repoPath) {
-    const composeNames = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
-    for (const name of composeNames) {
-        const composePath = path.join(repoPath, name);
-        if (fs.existsSync(composePath)) {
-            try {
-                const content = fs.readFileSync(composePath, 'utf8');
-                return yaml.load(content);
-            } catch (e) {
-                console.warn(`[Compose] Error parseando ${name}: ${e.message}`);
-                return null;
-            }
+const COMPOSE_NAMES = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
+
+function findComposeFile(repoPath) {
+    return COMPOSE_NAMES.find(name => fs.existsSync(path.join(repoPath, name))) || null;
+}
+
+/**
+ * Valida el texto de un compose. Nunca lanza: devuelve { ok: true, services, doc } o
+ * { ok: false, reason }. No repara nada (ni adivina servicios ni indentación): un compose
+ * vacío, de solo comentarios, sin "services:" o mal indentado antes acababa en
+ * "Cannot read properties of null (reading 'services')" a mitad del deploy.
+ */
+function loadCompose(raw, name = 'docker-compose.yml') {
+    if (typeof raw !== 'string' || raw.trim() === '') {
+        return { ok: false, reason: `${name} está vacío` };
+    }
+    const text = raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw; // quitar BOM
+
+    let doc;
+    try {
+        doc = yaml.load(text);
+    } catch (e) {
+        // js-yaml lanza con un archivo de solo comentarios: eso no es YAML roto
+        if (!/input is empty/.test(e.reason || e.message)) {
+            const where = e.mark ? ` en ${name} (línea ${e.mark.line + 1})` : ` en ${name}`;
+            return { ok: false, reason: `YAML inválido${where}: ${e.reason || e.message}` };
         }
     }
-    return null;
+
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+        return { ok: false, reason: `${name} no contiene una estructura válida (solo comentarios o vacío)` };
+    }
+
+    // Un servicio declarado sin cuerpo ("web:") llega como null: se descarta
+    const rawServices = doc.services;
+    const services = rawServices && typeof rawServices === 'object' && !Array.isArray(rawServices)
+        ? Object.fromEntries(Object.entries(rawServices).filter(([, svc]) => svc && typeof svc === 'object' && !Array.isArray(svc)))
+        : {};
+    if (Object.keys(services).length === 0) {
+        return { ok: false, reason: `${name} no define la clave "services"` };
+    }
+    return { ok: true, services, doc: { ...doc, services } };
+}
+
+// Única lectura del compose del repo. { file, compose, reason }: compose es null si no hay
+// archivo o no sirve (reason dice por qué); en ese caso se sigue con la detección por stack.
+function readRepoCompose(repoPath) {
+    const file = findComposeFile(repoPath);
+    if (!file) return { file: null, compose: null, reason: null };
+    let raw;
+    try {
+        raw = fs.readFileSync(path.join(repoPath, file), 'utf8');
+    } catch (e) {
+        return { file, compose: null, reason: `no se pudo leer ${file}: ${e.message}` };
+    }
+    const result = loadCompose(raw, file);
+    return result.ok
+        ? { file, compose: result.doc, reason: null }
+        : { file, compose: null, reason: result.reason };
+}
+
+// Solo informativo: StarDest no levanta todos los servicios del compose
+function composeServicesNotice(compose) {
+    const names = Object.keys(compose.services);
+    const hasInfra = names.some(n => isInfraService(n, compose.services[n]));
+    if (names.length < 2 && !hasInfra) return null;
+    return `ℹ Este repo define varios servicios (${names.join(', ')}). StarDest despliega la app (o frontend + backend) `
+        + 'y, si la necesita, crea su propia base de datos; el resto de servicios del compose no se levanta.';
 }
 
 const INFRA_IMAGE_PATTERNS = [
@@ -1019,7 +1078,8 @@ function resolveMultiServiceDeploy(repoPath, compose) {
 
     if (backend && frontend) {
         console.log(`[Compose] Doble servicio detectado: backend="${backend.name}" (${backend.fromCompose ? 'compose' : 'huérfano'}), frontend="${frontend.name}" (${frontend.fromCompose ? 'compose' : 'huérfano'})`);
-        return { mode: 'dual', backend, frontend };
+        // Los servicios del compose viajan con el plan: deployDualService no vuelve a leer el archivo
+        return { mode: 'dual', backend, frontend, composeServices: compose?.services || {} };
     }
 
     console.warn('[Compose] Múltiples servicios detectados pero no se pudo clasificar frontend/backend claramente. Usando el primero del compose.');
@@ -1191,27 +1251,8 @@ function endDeployTracking(userId) {
     else deployInProgress.set(userId, current - 1);
 }
 
-// Máximo de proyectos (subdominios) activos simultáneos por usuario.
-const MAX_DEPLOYS_PER_USER = 5;
-
-// Cuenta subdominios distintos con al menos un contenedor 'running' del
-// usuario. En modo dual (backend+frontend) ambos contenedores comparten
-// subdominio y cuentan como un solo proyecto. `excludeSubdomain` deja afuera
-// el subdominio al que se está desplegando ahora mismo, para que redesplegar
-// un proyecto ya existente no consuma el límite.
-async function countActiveDeploys(userId, excludeSubdomain) {
-    const containers = await docker.listContainers({ all: true });
-    const subdomains = new Set();
-    for (const c of containers) {
-        if (c.State !== 'running') continue;
-        if (c.Labels['deploy.userId'] !== userId) continue;
-        if (!c.Names.some(n => n.includes('container-'))) continue;
-        const subdomain = c.Labels['deploy.subdomain'] || c.Names[0].replace('/container-', '').replace(/-backend$|-frontend$/, '');
-        if (subdomain === excludeSubdomain) continue;
-        subdomains.add(subdomain);
-    }
-    return subdomains.size;
-}
+// Sin límite de proyectos activos por usuario: solo quedan los de ritmo de arriba
+// (por hora y simultáneos), que protegen al servidor de builds en ráfaga.
 
 const runDockerBuild = (stream, subdomain) => new Promise((resolve, reject) => {
     docker.modem.followProgress(stream, (err, outputRes) => {
@@ -1473,11 +1514,9 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             `PGSSLMODE=disable`,
         ];
 
-        const dbServiceName = Object.keys(deployPlan.backend.config).length
-            ? Object.keys((await parseDockerCompose(repoPath)).services).find(name =>
-                isInfraService(name, (parseDockerCompose(repoPath)).services[name])
-              )
-            : null;
+        // Backend huérfano (sin compose usable): no hay servicio de BD que mapear
+        const composeServices = deployPlan.composeServices || {};
+        const dbServiceName = Object.keys(composeServices).find(name => isInfraService(name, composeServices[name])) || null;
         const mappedEnv = mapAppEnvToDbCredentials(backend.config, dbServiceName, dbCredentials);
         backendEnv = [...backendEnv, ...mappedEnv];
     }
@@ -2257,8 +2296,26 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
 
         // Detectar si hay un docker-compose.yml en la raíz con uno o más servicios de app
         // (compose puede ser null — resolveMultiServiceDeploy también busca carpetas huérfanas sin él)
-        const compose = parseDockerCompose(repoPath);
+        const { compose, reason: composeProblem } = readRepoCompose(repoPath);
+        if (composeProblem) {
+            deployLog(subdomain, 'info', `⚠ ${composeProblem}. Se ignora el compose y se usa detección por stack.`);
+        } else if (compose) {
+            const notice = composeServicesNotice(compose);
+            if (notice) deployLog(subdomain, 'info', notice);
+        }
         const deployPlan = resolveMultiServiceDeploy(repoPath, compose);
+
+        // Compose inservible y nada más que desplegar: error claro en vez de dejar que Buildpacks falle sin explicación
+        const BUILDPACK_MARKERS = ['go.mod', 'Gemfile', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'Cargo.toml', 'composer.json', 'Procfile', 'project.toml'];
+        const hasOtherStack = hasDockerfile || isNextJs || isVite || isPython || isNode || dartProject || hasIndexHtml || hasPhpFiles
+            || BUILDPACK_MARKERS.some(f => fs.existsSync(path.join(repoPath, f)))
+            || fs.readdirSync(repoPath).some(f => /\.(csproj|fsproj)$/.test(f));
+        if (composeProblem && !deployPlan && !hasOtherStack) {
+            // composeProblem ya nombra el archivo: "docker-compose.yml está vacío", "YAML inválido en ..."
+            const msg = `No se pudo desplegar: ${composeProblem} y no se detectó otro tipo de proyecto.`;
+            deployLog(subdomain, 'error', `❌ ${msg}`);
+            throw new Error(msg);
+        }
 
         // PASO 3 — Detectar base de datos (la provisión ocurre más abajo, salvo en modo dual)
         const dbType = detectDatabase(repoPath);
@@ -2296,7 +2353,7 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
         }
 
         // Detectar puerto del repo
-        let appPort = monorepoApp?.port || detectPort(repoPath);
+        let appPort = monorepoApp?.port || detectPort(repoPath, compose);
         // Stacks cuyo Dockerfile generado fija el puerto (nginx, Flutter, Python, PHP): ahí el PORT del usuario no lo cambia
         let portFixedByStarDest = false;
         if (!appPort) {
@@ -2667,9 +2724,11 @@ EXPOSE ${appPort}
             }
 
             // Variables específicas detectadas del docker-compose.yml original del repo
+            // (un servicio huérfano —carpeta con Dockerfile— puede llegar aquí sin compose)
             if (monorepoApp) {
-                const dbServiceName = Object.keys(compose.services).find(name => {
-                    const svc = compose.services[name];
+                const composeServices = compose?.services || {};
+                const dbServiceName = Object.keys(composeServices).find(name => {
+                    const svc = composeServices[name];
                     return isInfraService(name, svc) && (svc.image || '').toLowerCase().includes(dbCredentials.dbType);
                 });
                 const mappedEnv = mapAppEnvToDbCredentials(monorepoApp.serviceConfig, dbServiceName, dbCredentials);
@@ -2835,26 +2894,9 @@ app.post('/deploy', requireAuth, async (req, res) => {
         });
     }
 
-    // El admin (ADMIN_GITHUB_IDS, sesión de GitHub) no tiene límite de proyectos, por hora ni simultáneos
+    // Nadie tiene límite de proyectos activos. El admin (ADMIN_GITHUB_IDS, sesión de GitHub)
+    // tampoco tiene el de deploys por hora ni simultáneos.
     const unlimited = isAdminUser(req.user);
-
-    const activeDeployCount = unlimited ? 0 : await countActiveDeploys(userId, subdomain);
-    if (!unlimited && activeDeployCount >= MAX_DEPLOYS_PER_USER) {
-        logger.warn({
-            event: 'deploy_limit_reached',
-            userId: req.user?.id,
-            subdomain,
-            current: activeDeployCount,
-            ip: getIP(req)
-        }, 'Deploy bloqueado por límite de proyectos activos');
-        return res.status(403).json({
-            status: 'error',
-            code: 'DEPLOY_LIMIT_REACHED',
-            details: `Alcanzaste el límite de ${MAX_DEPLOYS_PER_USER} proyectos activos. Elimina uno desde el Dashboard antes de desplegar uno nuevo.`,
-            current: activeDeployCount,
-            max: MAX_DEPLOYS_PER_USER,
-        });
-    }
 
     const rateCheck = unlimited ? { allowed: true } : canDeploy(userId);
     if (!rateCheck.allowed) {
