@@ -889,6 +889,7 @@ COPY package*.json ./
 RUN npm install --legacy-peer-deps
 COPY . .
 RUN chmod -R +x node_modules/.bin
+${BUILD_ENV_MARKER}
 RUN npm run build
 
 FROM nginx:alpine
@@ -1236,19 +1237,174 @@ const runDockerBuild = (stream, subdomain) => new Promise((resolve, reject) => {
     });
 });
 
-// Filtra las variables de entorno personalizadas que el usuario agrega desde
-// el formulario de deploy: deben ser "NOMBRE=valor" con un nombre válido de
-// variable de entorno. No son shell-interpoladas (van directo al array Env
-// de la API de Docker), pero igual se validan del lado del servidor por si
-// alguien llama al endpoint directo sin pasar por el sanitizado del frontend.
-const ENV_VAR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-function sanitizeUserEnv(userEnv) {
-    if (!Array.isArray(userEnv)) return [];
-    return userEnv.filter(v => typeof v === 'string' && ENV_VAR_PATTERN.test(v));
+// ==========================================
+// --- VARIABLES DE ENTORNO POR DEPLOY ---
+// ==========================================
+// Única fuente de verdad: un archivo cifrado por subdominio. deployApp las lee de aquí, así que
+// el formulario, el Redeploy y el webhook nunca tienen que pasarlas. Los valores no se escriben
+// en etiquetas de Docker ni en logs (solo los nombres).
+const { parseEnv } = require('./envParser');
+
+// Misma expresión que WEBHOOKS_DIR: DEPLOYS_DIR se declara más abajo (TDZ)
+const ENV_DIR = path.join(process.env.DEPLOYS_DIR || path.join(__dirname, '..', '..'), 'env');
+const ENV_FILE = path.join(ENV_DIR, 'vars.json');
+// Derivada del mismo secreto que firma las sesiones. Si solo se usara SESSION_SECRET y en
+// producción solo existiera JWT_SECRET, la clave sería 'dev-secret'. Si el secreto cambia,
+// las variables guardadas dejan de poder leerse y hay que volver a escribirlas.
+const ENV_KEY = crypto.createHash('sha256')
+    .update('env-vars:' + (process.env.JWT_SECRET || process.env.SESSION_SECRET || 'dev-secret')).digest();
+const ENV_LIMITS = { count: 100, key: 128, value: 32 * 1024, total: 128 * 1024 };
+const ENV_BLOCKED = new Set(['PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH']);
+
+function envEncrypt(plain) {
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv('aes-256-gcm', ENV_KEY, iv);
+    const enc = Buffer.concat([c.update(plain, 'utf8'), c.final()]);
+    return [iv, c.getAuthTag(), enc].map(b => b.toString('base64')).join('.');
+}
+function envDecrypt(text) {
+    const [iv, tag, enc] = text.split('.').map(x => Buffer.from(x, 'base64'));
+    const d = crypto.createDecipheriv('aes-256-gcm', ENV_KEY, iv);
+    d.setAuthTag(tag);
+    return Buffer.concat([d.update(enc), d.final()]).toString('utf8');
 }
 
-async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, userEnv = []) {
+function readEnvStore() {
+    try { return JSON.parse(fs.readFileSync(ENV_FILE, 'utf8')); } catch { return {}; }
+}
+function writeEnvStore(data) {
+    fs.mkdirSync(ENV_DIR, { recursive: true });
+    const tmp = `${ENV_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(tmp, ENV_FILE);            // escritura atómica
+}
+
+// → [{ key, value }]. Si no se puede descifrar, devuelve [] y lo avisa sin mostrar nada
+function getDeployEnv(subdomain) {
+    const entry = readEnvStore()[subdomain];
+    if (!entry) return [];
+    try { return JSON.parse(envDecrypt(entry.data)); }
+    catch { console.warn(`[Env] ${subdomain}: no se pudieron descifrar las variables (¿cambió JWT_SECRET?)`); return []; }
+}
+function setDeployEnv(subdomain, userId, vars) {
+    const store = readEnvStore();
+    const unique = [...new Map(vars.map(v => [v.key, { key: v.key, value: v.value }])).values()];   // la última clave gana
+    if (unique.length === 0) delete store[subdomain];
+    else store[subdomain] = { userId: String(userId), updatedAt: new Date().toISOString(), data: envEncrypt(JSON.stringify(unique)) };
+    writeEnvStore(store);
+}
+function deleteDeployEnv(subdomain) {
+    const store = readEnvStore();
+    if (store[subdomain]) { delete store[subdomain]; writeEnvStore(store); }
+}
+
+function validateEnv(vars) {
+    const problems = [];
+    if (vars.length > ENV_LIMITS.count) problems.push(`Máximo ${ENV_LIMITS.count} variables`);
+    let total = 0;
+    for (const { key, value } of vars) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || key.length > ENV_LIMITS.key) problems.push(`Nombre inválido: ${String(key).slice(0, 40)}`);
+        if (ENV_BLOCKED.has(key)) problems.push(`${key} no se puede redefinir`);
+        if (String(value).includes('\0')) problems.push(`${key}: el valor contiene un carácter nulo`);
+        if (Buffer.byteLength(String(value)) > ENV_LIMITS.value) problems.push(`${key}: valor demasiado largo`);
+        total += key.length + Buffer.byteLength(String(value));
+    }
+    if (total > ENV_LIMITS.total) problems.push('Las variables ocupan demasiado en total');
+    return problems;
+}
+
+// [{ key, value }] desde el cuerpo de una petición (se ignoran las filas sin nombre)
+function envFromBody(list) {
+    return list
+        .map(v => ({ key: String(v?.key ?? '').trim(), value: String(v?.value ?? '') }))
+        .filter(v => v.key);
+}
+
+// Variables de StarDest + las del usuario (las del usuario ganan). Solo se registran nombres, nunca valores.
+function mergeEnv(injected, userVars, subdomain) {
+    const map = new Map();
+    for (const e of injected) { const i = e.indexOf('='); map.set(e.slice(0, i), e.slice(i + 1)); }
+    const replaced = [];
+    for (const { key, value } of userVars) {
+        if (map.has(key) && map.get(key) !== value) replaced.push(key);
+        map.set(key, value);
+    }
+    if (userVars.length) {
+        console.log(`[Env] ${subdomain}: ${userVars.length} variables propias (${userVars.map(v => v.key).join(', ')})`);
+        deployLog(subdomain, 'info', `Variables de entorno: ${userVars.map(v => v.key).join(', ')}`);
+        if (replaced.length) {
+            console.log(`[Env] ${subdomain}: reemplazan valores de StarDest: ${replaced.join(', ')}`);
+            deployLog(subdomain, 'info', `Tus variables reemplazan las de StarDest: ${replaced.join(', ')}`);
+        }
+    }
+    return [...map].map(([k, v]) => `${k}=${v}`);
+}
+
+// ── Variables en el build ──
+// Las de prefijo público acaban dentro del JavaScript compilado: no son secretas.
+const PUBLIC_ENV_PREFIXES = ['VITE_', 'NEXT_PUBLIC_', 'REACT_APP_', 'NUXT_PUBLIC_', 'EXPO_PUBLIC_', 'GATSBY_', 'PUBLIC_'];
+const isPublicVar = (key) => PUBLIC_ENV_PREFIXES.some(p => key.startsWith(p));
+
+// Líneas para los Dockerfiles QUE GENERA StarDest, antes del `RUN npm run build`.
+// Solo llevan el nombre: el valor viaja por buildargs y nunca se escribe en el Dockerfile.
+function buildEnvLines(userVars) {
+    return userVars.filter(v => isPublicVar(v.key)).map(v => `ARG ${v.key}\nENV ${v.key}=$${v.key}`).join('\n');
+}
+
+// generateFrontendDockerfile corre antes de conocer las variables (la detección del monorepo
+// es síncrona): deja esta marca y applyBuildEnvMarker la reemplaza justo antes de construir.
+// Un Dockerfile del repo nunca la tiene, así que no se toca.
+const BUILD_ENV_MARKER = '# @stardest-build-env';
+function applyBuildEnvMarker(dockerfilePath, userVars) {
+    let text;
+    try { text = fs.readFileSync(dockerfilePath, 'utf8'); } catch { return; }
+    if (!text.includes(BUILD_ENV_MARKER)) return;
+    fs.writeFileSync(dockerfilePath, text.split(BUILD_ENV_MARKER).join(buildEnvLines(userVars)));
+}
+
+// Build args para un Dockerfile ya escrito (generado o del repo): solo las variables que declara con ARG
+function buildArgsFor(dockerfilePath, userVars) {
+    let text = '';
+    try { text = fs.readFileSync(dockerfilePath, 'utf8'); } catch { return {}; }
+    const declared = new Set([...text.matchAll(/^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)/gim)].map(m => m[1]));
+    const args = {};
+    for (const { key, value } of userVars) if (declared.has(key)) args[key] = value;
+    return args;
+}
+
+// Copia una sola vez las variables que vivían en la etiqueta deploy.userEnv (formato "CLAVE=valor")
+// Se marca como hecha: si alguien vacía sus variables antes de redesplegar, la etiqueta vieja
+// sigue en el contenedor y no debe restaurarlas en el siguiente arranque.
+async function migrateEnvLabels() {
+    const done = path.join(ENV_DIR, '.migrated-from-labels');
+    if (fs.existsSync(done)) return;
+    const store = readEnvStore();
+    const containers = await docker.listContainers({ all: true });
+    let migrated = 0;
+    for (const c of containers) {
+        const raw = c.Labels['deploy.userEnv'];
+        if (!raw || !(c.Names[0] || '').startsWith('/container-')) continue;
+        const sub = c.Labels['deploy.subdomain'] || c.Names[0].replace(/^\/container-/, '').replace(/-(backend|frontend)$/, '');
+        if (store[sub]) continue;
+        try {
+            const vars = JSON.parse(raw).map(v => typeof v === 'string'
+                ? { key: v.slice(0, v.indexOf('=')), value: v.slice(v.indexOf('=') + 1) }
+                : { key: v.key, value: v.value }).filter(v => v.key);
+            if (vars.length && !validateEnv(vars).length) {
+                setDeployEnv(sub, c.Labels['deploy.userId'] || 'unknown', vars);
+                store[sub] = true;   // el backend y el frontend de un deploy dual no se migran dos veces
+                migrated++;
+            }
+        } catch { /* etiqueta con otro formato: se ignora */ }
+    }
+    if (migrated) console.log(`[Env] Migradas las variables de ${migrated} deploys desde etiquetas`);
+    fs.mkdirSync(ENV_DIR, { recursive: true });
+    fs.writeFileSync(done, new Date().toISOString());
+}
+
+async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath) {
     const { backend, frontend } = deployPlan;
+    const userEnv = getDeployEnv(subdomain);
     const backendImageName = `user-app-${subdomain.toLowerCase()}-backend`;
     const frontendImageName = `user-app-${subdomain.toLowerCase()}-frontend`;
 
@@ -1262,20 +1418,22 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
 
     // 2. Parchar y construir imagen del BACKEND
     ensureDockerfileCopiesSource(backend.dockerfilePath);
+    applyBuildEnvMarker(backend.dockerfilePath, userEnv);
     console.log(`[Dual] Construyendo backend desde ${backend.buildContext}...`);
     let stream = await docker.buildImage(
         { context: backend.buildContext, src: ['.'] },
-        { t: backendImageName, dockerfile: path.basename(backend.dockerfilePath) }
+        { t: backendImageName, dockerfile: path.basename(backend.dockerfilePath), buildargs: buildArgsFor(backend.dockerfilePath, userEnv) }
     );
     await runDockerBuild(stream, subdomain);
 
     // 3. Parchar y construir imagen del FRONTEND
     ensureDockerfileCopiesSource(frontend.dockerfilePath);
+    applyBuildEnvMarker(frontend.dockerfilePath, userEnv);
     console.log(`[Dual] Construyendo frontend desde ${frontend.buildContext}...`);
     const buildFrontend = async () => {
         const fstream = await docker.buildImage(
             { context: frontend.buildContext, src: ['.'] },
-            { t: frontendImageName, dockerfile: path.basename(frontend.dockerfilePath) }
+            { t: frontendImageName, dockerfile: path.basename(frontend.dockerfilePath), buildargs: buildArgsFor(frontend.dockerfilePath, userEnv) }
         );
         await runDockerBuild(fstream, subdomain);
     };
@@ -1325,12 +1483,14 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
     }
 
     // 6. Lanzar contenedor BACKEND con PathPrefix /api
-    const backendPort = backend.port || '80';
-    const cleanUserEnv = sanitizeUserEnv(userEnv);
+    let backendPort = backend.port || '80';
+    // PORT del usuario: Traefik apunta a ese puerto (si no, el backend escucharía en otro y daría 502)
+    const userPort = userEnv.find(v => v.key === 'PORT');
+    if (userPort && /^\d{2,5}$/.test(userPort.value)) backendPort = String(userPort.value);
     const backendContainer = await docker.createContainer({
         Image: backendImageName,
         name: `container-${subdomain}-backend`,
-        Env: [...backendEnv, ...cleanUserEnv],
+        Env: mergeEnv(backendEnv, userEnv, subdomain),
         Labels: {
             "traefik.enable": "true",
             [`traefik.http.routers.${subdomain}-backend.rule`]: `Host(\`${subdomain}.stardest.com\`) && PathPrefix(\`/api\`)`,
@@ -1344,7 +1504,6 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             "deploy.timestamp": new Date().toISOString(),
             "deploy.userId": userId || 'anonymous',
             "deploy.userEmail": userEmail || 'anonymous',
-            "deploy.userEnv": JSON.stringify(cleanUserEnv),
             ...(dbCredentials ? {
                 "deploy.db.type":       dbCredentials.dbType,
                 "deploy.db.host":       dbCredentials.dbHost,
@@ -1375,7 +1534,7 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
     const frontendContainer = await docker.createContainer({
         Image: frontendImageName,
         name: `container-${subdomain}-frontend`,
-        Env: cleanUserEnv,
+        Env: [],   // nginx estático: las variables públicas ya van dentro del build
         Labels: {
             "traefik.enable": "true",
             [`traefik.http.routers.${subdomain}-frontend.rule`]: `Host(\`${subdomain}.stardest.com\`)`,
@@ -1389,7 +1548,6 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             "deploy.timestamp": new Date().toISOString(),
             "deploy.userId": userId || 'anonymous',
             "deploy.userEmail": userEmail || 'anonymous',
-            "deploy.userEnv": JSON.stringify(cleanUserEnv),
         },
         HostConfig: {
             NetworkMode: "deploys_internal_network",
@@ -1990,7 +2148,9 @@ function runExclusiveFlutterBuild(subdomain, task) {
     return run;
 }
 
-async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userEmail = 'anonymous', userEnv = []) {
+async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userEmail = 'anonymous') {
+    // Única fuente de las variables: el formulario, el Redeploy y el webhook ya no las pasan
+    const userEnv = getDeployEnv(subdomain);
     const tempDir = path.join(__dirname, 'temp');
     if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir);
 
@@ -2104,7 +2264,7 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
         const dbType = detectDatabase(repoPath);
 
         if (deployPlan && deployPlan.mode === 'dual') {
-            return await deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, userEnv);
+            return await deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath);
         }
 
         // Si es modo 'single', adaptar a la variable monorepoApp existente para no romper monorepo-compose.md
@@ -2137,6 +2297,8 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
 
         // Detectar puerto del repo
         let appPort = monorepoApp?.port || detectPort(repoPath);
+        // Stacks cuyo Dockerfile generado fija el puerto (nginx, Flutter, Python, PHP): ahí el PORT del usuario no lo cambia
+        let portFixedByStarDest = false;
         if (!appPort) {
             if (isNextJs)      appPort = '3000';
             else if (isVite)   appPort = '3000';
@@ -2158,10 +2320,11 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
 
             // Asegurar que el Dockerfile copie el código fuente antes de buildear
             ensureDockerfileCopiesSource(dockerfileFullPath);
+            applyBuildEnvMarker(dockerfileFullPath, userEnv);
 
             const stream = await docker.buildImage(
                 { context: buildContext, src: ['.'] },
-                { t: imageName, dockerfile: dockerfileName }
+                { t: imageName, dockerfile: dockerfileName, buildargs: buildArgsFor(dockerfileFullPath, userEnv) }
             );
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
@@ -2177,10 +2340,11 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
             }
             console.log(`Proyecto Flutter detectado. Generando Dockerfile con nginx...`);
             deployLog(subdomain, 'info', `Stack detectado: Flutter Web`);
+            portFixedByStarDest = true;
             appPort = '3000'; // detectPort corre antes de que exista el Dockerfile generado
 
             await buildFlutterWithRetry(repoPath, subdomain, async () => {
-                const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+                const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
                 deployLog(subdomain, 'info', `Construyendo imagen Docker (Flutter puede tardar varios minutos)...`);
                 await runDockerBuild(stream, subdomain);
             });
@@ -2191,7 +2355,7 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
             writeDartServerDockerfile(repoPath, dartProject.entry);
             appPort = '3000';
 
-            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
 
@@ -2297,24 +2461,27 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
+${buildEnvLines(userEnv)}
 RUN npm run build
 
 ${runnerStage}
 `;
             fs.writeFileSync(path.join(repoPath, 'Dockerfile'), dockerfile);
             console.log(`Dockerfile generado (modo: ${hasStandaloneOutput ? 'standalone' : 'npm start'})`);
-            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
 
         } else if (isVite) {
             console.log(`Proyecto Vite/React detectado. Generando Dockerfile con Nginx...`);
             deployLog(subdomain, 'info', `Stack detectado: Vite/React`);
+            portFixedByStarDest = true;
             const dockerfile = `FROM node:20-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm install --legacy-peer-deps && npm install react-is --legacy-peer-deps
 COPY . .
+${buildEnvLines(userEnv)}
 RUN npm run build
 
 FROM nginx:alpine
@@ -2324,13 +2491,14 @@ EXPOSE ${appPort}
 `;
             fs.writeFileSync(path.join(repoPath, 'Dockerfile'), dockerfile);
             console.log('Dockerfile de Nginx generado exitosamente.');
-            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
 
         } else if (isPython) {
             console.log(`Proyecto Python detectado. Escaneando código y dependencias...`);
             deployLog(subdomain, 'info', `Stack detectado: Python`);
+            portFixedByStarDest = true;
             const reqText = readTextFileSafe(requirementsPath);
             const reqContent = reqText.toLowerCase();
             let linuxDeps = [];
@@ -2368,7 +2536,7 @@ CMD ${JSON.stringify(entry.cmd)}
 `;
             fs.writeFileSync(path.join(repoPath, 'Dockerfile'), dockerfile);
             console.log(`Dockerfile de Python (${entry.framework}) generado exitosamente.`);
-            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
 
@@ -2388,13 +2556,14 @@ CMD ["npm", "start"]
 `;
             fs.writeFileSync(path.join(repoPath, 'Dockerfile'), dockerfile);
             console.log('Dockerfile para Node.js generado exitosamente.');
-            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
 
         } else if (hasIndexHtml) {
             console.log(`Sitio estático detectado (index.html). Generando Dockerfile con Nginx...`);
             deployLog(subdomain, 'info', `Stack detectado: Sitio estático`);
+            portFixedByStarDest = true;
             const dockerfile = `FROM nginx:alpine
 RUN printf 'server {\\nlisten ${appPort};\\nroot /usr/share/nginx/html;\\nindex index.html;\\nlocation / {\\ntry_files $uri $uri/ /index.html;\\n}\\n}\\n' > /etc/nginx/conf.d/default.conf
 COPY . /usr/share/nginx/html
@@ -2402,13 +2571,14 @@ EXPOSE ${appPort}
 `;
             fs.writeFileSync(path.join(repoPath, 'Dockerfile'), dockerfile);
             console.log('Dockerfile estático de Nginx generado exitosamente.');
-            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
 
         } else if (hasPhpFiles) {
             console.log('Proyecto PHP plano detectado. Generando Dockerfile con Apache...');
             deployLog(subdomain, 'info', `Stack detectado: PHP`);
+            portFixedByStarDest = true;
             const dockerfile = `FROM php:8.2-apache
 RUN docker-php-ext-install pdo pdo_mysql mysqli
 RUN sed -i "s/80/${appPort}/g" /etc/apache2/ports.conf /etc/apache2/sites-enabled/000-default.conf
@@ -2417,7 +2587,7 @@ EXPOSE ${appPort}
 `;
             fs.writeFileSync(path.join(repoPath, 'Dockerfile'), dockerfile);
             console.log('Dockerfile PHP/Apache generado exitosamente.');
-            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName });
+            const stream = await docker.buildImage({ context: repoPath, src: ['.'] }, { t: imageName, buildargs: buildArgsFor(path.join(repoPath, 'Dockerfile'), userEnv) });
             deployLog(subdomain, 'info', `Construyendo imagen Docker...`);
             await runDockerBuild(stream, subdomain);
 
@@ -2527,11 +2697,21 @@ EXPOSE ${appPort}
             customDomainLabels[`traefik.http.routers.${routerName}.priority`]         = '20';
         });
 
-        const cleanUserEnv = sanitizeUserEnv(userEnv);
+        // PORT del usuario: Traefik apunta a ese puerto, si la aplicación es la que lo lee
+        const userPort = userEnv.find(v => v.key === 'PORT');
+        if (userPort && /^\d{2,5}$/.test(userPort.value) && userPort.value !== String(appPort)) {
+            if (portFixedByStarDest) {
+                deployLog(subdomain, 'info', `PORT=${userPort.value} se ignora para el enrutamiento: este stack escucha en el ${appPort}`);
+            } else {
+                appPort = String(userPort.value);
+                console.log(`[Port] ${subdomain}: se usa el PORT del usuario (${appPort})`);
+            }
+        }
+
         const container = await docker.createContainer({
             Image: imageName,
             name: `container-${subdomain}`,
-            Env: [...dbEnv, ...cleanUserEnv],
+            Env: mergeEnv(dbEnv, userEnv, subdomain),
             Labels: {
                 "traefik.enable": "true",
                 [`traefik.http.routers.${subdomain}.rule`]: `Host(\`${subdomain}.stardest.com\`)`,
@@ -2543,7 +2723,6 @@ EXPOSE ${appPort}
                 "deploy.timestamp": new Date().toISOString(),
                 "deploy.userId": userId,
                 "deploy.userEmail": userEmail,
-                "deploy.userEnv": JSON.stringify(cleanUserEnv),
                 ...(dbCredentials ? {
                     "deploy.db.type":       dbCredentials.dbType,
                     "deploy.db.host":       dbCredentials.dbHost,
@@ -2625,7 +2804,25 @@ app.post('/deploy', requireAuth, async (req, res) => {
 
     const userId = req.user.id || 'anonymous';
     const userEmail = req.user.email || 'anonymous';
-    const userEnv = sanitizeUserEnv(env);
+
+    // Variables: solo se reemplazan si llegan en la petición. El Redeploy no las manda y
+    // conserva las guardadas; deployApp las lee del almacén.
+    let userEnv = null;
+    if (Array.isArray(env)) {
+        userEnv = envFromBody(env);
+        const problems = validateEnv(userEnv);
+        if (problems.length) return res.status(400).json({ status: 'error', details: problems[0] });
+    }
+
+    // Un subdominio ajeno no se puede pisar: además de su app, se usarían sus variables guardadas
+    const ownContainers = await docker.listContainers({ all: true });
+    const taken = ownContainers.find(c =>
+        c.Names.some(n => [`/container-${subdomain}`, `/container-${subdomain}-backend`, `/container-${subdomain}-frontend`].includes(n)) &&
+        c.Labels['deploy.userId'] !== String(userId));
+    if (taken) return res.status(403).json({ status: 'error', code: 'SUBDOMAIN_TAKEN', details: 'Ese subdominio pertenece a otro usuario' });
+    // Variables guardadas de otro usuario sin contenedor (p. ej. su primer deploy falló): no se heredan
+    const storedEnv = readEnvStore()[subdomain];
+    if (storedEnv && storedEnv.userId !== String(userId)) deleteDeployEnv(subdomain);
 
     const actualBranch = branch || 'main';
 
@@ -2683,7 +2880,8 @@ app.post('/deploy', requireAuth, async (req, res) => {
 
     startDeployTracking(userId);
     try {
-        const url = await deployApp(repoUrl, subdomain, actualBranch, userId, userEmail, userEnv);
+        if (userEnv) setDeployEnv(subdomain, userId, userEnv);
+        const url = await deployApp(repoUrl, subdomain, actualBranch, userId, userEmail);
         saveDeployment(repoUrl, actualBranch, subdomain);
         logger.info({
             event: 'deploy_success',
@@ -2992,8 +3190,8 @@ async function runWebhookRedeploy(job) {
             return;
         }
         recordDeployEvent('webhook', { subdomain, userId: job.userId, userEmail: job.userEmail, repoUrl: job.repoUrl, branch: job.branch });
-        // Conserva dueño y variables de entorno del contenedor actual
-        await deployApp(job.repoUrl, subdomain, job.branch, job.userId, job.userEmail, job.userEnv);
+        // Conserva el dueño del contenedor actual; las variables las lee deployApp del almacén
+        await deployApp(job.repoUrl, subdomain, job.branch, job.userId, job.userEmail);
         recordDeployEvent('success', { subdomain, userId: job.userId, userEmail: job.userEmail, repoUrl: job.repoUrl, source: 'webhook' });
         console.log(`[Webhook] ${subdomain} actualizado con éxito`);
     } catch (e) {
@@ -3037,15 +3235,12 @@ app.post('/webhook', async (req, res) => {
             if ((L['deploy.branch'] || 'main') !== branch) continue;
             const sub = L['deploy.subdomain'] || name.replace(/^container-/, '').replace(/-(backend|frontend)$/, '');
             if (candidates.has(sub)) continue;
-            let userEnv = [];
-            try { userEnv = JSON.parse(L['deploy.userEnv'] || '[]'); } catch { userEnv = []; }
             candidates.set(sub, {
                 subdomain: sub,
                 repoUrl: L['deploy.repo'],
                 branch,
                 userId: L['deploy.userId'] || 'anonymous',
                 userEmail: L['deploy.userEmail'] || 'anonymous',
-                userEnv,
             });
         }
 
@@ -3108,6 +3303,45 @@ app.post('/deploys/:subdomain/webhook/rotate', requireAuth, async (req, res) => 
     }
 });
 
+// Variables de entorno de un deploy propio. Los cambios se aplican en el siguiente deploy.
+app.get('/deploys/:subdomain/env', requireAuth, async (req, res) => {
+    const { subdomain } = req.params;
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(subdomain)) return res.status(400).json({ error: 'Subdominio inválido' });
+    try {
+        if (!(await findOwnedDeploy(subdomain, req.user))) return res.status(404).json({ error: 'Deploy no encontrado' });
+        res.set('Cache-Control', 'no-store');
+        res.json({ vars: getDeployEnv(subdomain) });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Acepta { vars: [{ key, value }] } o { raw: "contenido de un .env" }
+app.put('/deploys/:subdomain/env', requireAuth, async (req, res) => {
+    const { subdomain } = req.params;
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(subdomain)) return res.status(400).json({ error: 'Subdominio inválido' });
+    try {
+        if (!(await findOwnedDeploy(subdomain, req.user))) return res.status(404).json({ error: 'Deploy no encontrado' });
+
+        let vars;
+        if (typeof req.body?.raw === 'string') {
+            vars = parseEnv(req.body.raw).vars.map(({ key, value }) => ({ key, value }));
+        } else if (Array.isArray(req.body?.vars)) {
+            vars = envFromBody(req.body.vars);
+        } else {
+            return res.status(400).json({ error: 'Falta "vars" o "raw"' });
+        }
+        const problems = validateEnv(vars);
+        if (problems.length) return res.status(400).json({ error: problems[0], problems });
+
+        setDeployEnv(subdomain, req.user.id, vars);
+        console.log(`[Env] ${subdomain}: variables actualizadas (${vars.map(v => v.key).join(', ') || 'ninguna'})`);
+        res.json({ saved: new Set(vars.map(v => v.key)).size });   // las repetidas se guardan una vez
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
 // Elimina todos los contenedores de un deploy (app, backend/frontend, DB y Adminer).
 // No valida dueño: eso lo hace cada endpoint que la llama.
 async function removeDeployContainers(subdomain, containers) {
@@ -3128,8 +3362,9 @@ async function removeDeployContainers(subdomain, containers) {
             removed.push(n.slice(1));
         }
     }
-    // Si alguien crea después un deploy con el mismo subdominio, no hereda el secreto
+    // Si alguien crea después un deploy con el mismo subdominio, no hereda el secreto ni las variables
     deleteWebhookSecret(subdomain);
+    deleteDeployEnv(subdomain);
     return removed;
 }
 
@@ -3197,10 +3432,8 @@ app.get('/deploys', requireAuth, async (req, res) => {
                     customDomains: Object.entries(allCustomDomains)
                         .filter(([, v]) => v.subdomain === subdomain)
                         .map(([domain]) => ({ domain })),
-                    userEnv: (() => {
-                        try { return JSON.parse(labels['deploy.userEnv'] || '[]'); }
-                        catch (e) { return []; }
-                    })(),
+                    // Solo cuántas: los valores se piden aparte con GET /deploys/:subdomain/env
+                    envCount: getDeployEnv(subdomain).length,
                 };
             }
 
@@ -4447,4 +4680,8 @@ setInterval(() => {
     }
 }, 10 * 60 * 1000).unref();
 
-app.listen(4000, () => console.log("StarDest en puerto 4000"));
+app.listen(4000, () => {
+    console.log("StarDest en puerto 4000");
+    // Una sola vez: las variables que vivían en la etiqueta deploy.userEnv pasan al almacén cifrado
+    migrateEnvLabels().catch(e => console.warn('[Env] No se pudo migrar desde etiquetas:', e.message));
+});

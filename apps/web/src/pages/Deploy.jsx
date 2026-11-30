@@ -8,6 +8,8 @@ import WebhookInstructions from '../components/WebhookInstructions';
 import DeployLogs from '../components/DeployLogs';
 import VideoBackground from '../components/VideoBackground';
 import RocketLaunch from '../components/RocketLaunch';
+import EnvEditor from '../components/EnvEditor';
+import { toPayload } from '../lib/envRows';
 
 
 /** Lightweight hook: re-renders when theme/lang changes */
@@ -29,7 +31,7 @@ export default function Deploy() {
   const [formData, setFormData] = useState({ repoUrl: '', branch: '', subdomain: '' });
   const [branches, setBranches] = useState([]);
   const [loadingBranches, setLoadingBranches] = useState(false);
-  const [envVars, setEnvVars] = useState([{ key: '', value: '' }]);
+  const [envRows, setEnvRows] = useState([]);
   // states: 'form' | 'confirm' | 'progress' | 'success' | 'error'
   const [phase, setPhase] = useState('form');
   const [errorMessage, setErrorMessage] = useState('');
@@ -136,22 +138,11 @@ export default function Deploy() {
     setSubdomainError(validateSubdomain(val));
   };
 
-  const addEnvVar = () => {
-    setEnvVars(prev => [...prev, { key: '', value: '' }]);
-  };
-
-  const removeEnvVar = (index) => {
-    setEnvVars(prev => prev.filter((_, i) => i !== index));
-  };
-
-  const updateEnvVar = (index, field, value) => {
-    setEnvVars(prev => prev.map((v, i) => i === index ? { ...v, [field]: value } : v));
-  };
-
-  const buildEnvPayload = () => {
-    return envVars
-      .filter(v => v.key.trim() !== '')
-      .map(v => `${v.key.trim()}=${v.value}`);
+  // Solo se mandan si hay alguna: así, volver a desplegar un proyecto existente desde aquí
+  // con el editor vacío no borra las variables que ya tiene (se editan desde el Dashboard)
+  const buildEnvBody = () => {
+    const env = toPayload(envRows);
+    return env.length ? { env } : {};
   };
 
   const handleFormSubmit = (e) => {
@@ -182,10 +173,10 @@ export default function Deploy() {
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ ...formData, env: buildEnvPayload() }),
+      body: JSON.stringify({ ...formData, ...buildEnvBody() }),
     }).then(async (res) => {
-      // 429 = rate limit · 503 = deploys en pausa por mantenimiento (Console)
-      if (res.status === 429 || res.status === 503) {
+      // 400 = variables inválidas · 429 = rate limit · 503 = deploys en pausa por mantenimiento (Console)
+      if (res.status === 400 || res.status === 429 || res.status === 503) {
         const data = await res.json().catch(() => ({}));
         handleDeployFail(data.details || d.error.title);
       } else if (res.status === 403) {
@@ -709,85 +700,7 @@ export default function Deploy() {
                 </div>
 
                 {/* ── Variables de entorno ── */}
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                    <label style={{
-                      fontFamily: "'Inter',sans-serif", fontSize: 12, fontWeight: 600,
-                      color: labelColor,
-                    }}>
-                      {d.form.env_label} <span style={{ fontWeight: 400, opacity: 0.6 }}>{d.form.env_optional}</span>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={addEnvVar}
-                      style={{
-                        fontSize: 12, padding: '4px 10px',
-                        border: '1px solid var(--px-border)', borderRadius: 'var(--px-radius-sm)',
-                        background: 'transparent', color: 'var(--px-muted)', cursor: 'pointer',
-                        fontFamily: "'Inter',sans-serif",
-                      }}
-                    >
-                      {d.form.env_add}
-                    </button>
-                  </div>
-
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {envVars.map((v, i) => (
-                      <div key={i} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <input
-                          type="text"
-                          placeholder={d.form.env_key_ph}
-                          value={v.key}
-                          onChange={e => updateEnvVar(i, 'key', e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, ''))}
-                          style={{
-                            flex: 1,
-                            padding: '9px 12px', fontSize: 13,
-                            fontFamily: "'JetBrains Mono',monospace",
-                            background: inputBg, color: inputColor,
-                            border: `1px solid ${inputBorder}`,
-                            borderRadius: inputRadius, outline: 'none',
-                          }}
-                        />
-                        <span style={{ color: 'var(--px-muted)', fontSize: 14, flexShrink: 0 }}>=</span>
-                        <input
-                          type="text"
-                          placeholder={d.form.env_value_ph}
-                          value={v.value}
-                          onChange={e => updateEnvVar(i, 'value', e.target.value)}
-                          style={{
-                            flex: 2,
-                            padding: '9px 12px', fontSize: 13,
-                            fontFamily: "'JetBrains Mono',monospace",
-                            background: inputBg, color: inputColor,
-                            border: `1px solid ${inputBorder}`,
-                            borderRadius: inputRadius, outline: 'none',
-                          }}
-                        />
-                        {envVars.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => removeEnvVar(i)}
-                            style={{
-                              width: 32, height: 32, flexShrink: 0,
-                              border: '1px solid var(--px-border)', borderRadius: 'var(--px-radius-sm)',
-                              background: 'transparent', color: 'var(--px-muted)',
-                              cursor: 'pointer', fontSize: 16, display: 'flex',
-                              alignItems: 'center', justifyContent: 'center',
-                            }}
-                          >
-                            ×
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-
-                  {envVars.some(v => v.key) && (
-                    <p style={{ fontSize: 11, color: 'var(--px-muted)', marginTop: 8, opacity: 0.6 }}>
-                      {d.form.env_db_hint}
-                    </p>
-                  )}
-                </div>
+                <EnvEditor rows={envRows} onChange={setEnvRows} />
 
                 <button
                   type="submit"

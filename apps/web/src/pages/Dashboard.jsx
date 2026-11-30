@@ -7,6 +7,7 @@ import { CopyIcon, CheckIcon } from '../components/Icons';
 import GitHubReposPanel from '../components/GitHubReposPanel';
 import VideoBackground from '../components/VideoBackground';
 import WebhookInstructions from '../components/WebhookInstructions';
+import EnvModal from '../components/EnvModal';
 
 // Debe coincidir con MAX_DEPLOYS_PER_USER en apps/builder/index.js
 const MAX_DEPLOYS_PER_USER = 5;
@@ -304,7 +305,7 @@ export default function Dashboard() {
     const [cooldowns, setCooldowns] = useState({});
     const [now, setNow] = useState(Date.now());
     const [showDb, setShowDb] = useState({});
-    const [showEnv, setShowEnv] = useState({});
+    const [envFor, setEnvFor] = useState(null);
     const [webhookFor, setWebhookFor] = useState(null);
     const [copiedField, setCopiedField] = useState(null);
 
@@ -410,6 +411,14 @@ export default function Dashboard() {
                     repoUrl={webhookFor.repo}
                     title={t.webhook.title_for(webhookFor.subdomain)}
                     onClose={() => setWebhookFor(null)}
+                />
+            )}
+            {envFor && (
+                <EnvModal
+                    deploy={envFor}
+                    onClose={() => setEnvFor(null)}
+                    onSaved={(count) => setDeploys(prev => prev.map(x => (x.subdomain === envFor.subdomain ? { ...x, envCount: count } : x)))}
+                    onRedeploy={handleRedeploy}
                 />
             )}
 
@@ -636,6 +645,26 @@ export default function Dashboard() {
                                         {t.webhook.button}
                                     </button>
                                 )}
+                                {deploy.repo !== 'unknown' && deploy.repo !== 'zip-upload' && (
+                                    <button
+                                        onClick={() => setEnvFor(deploy)}
+                                        className="flex-1 sm:flex-none"
+                                        style={{
+                                            fontFamily: "'Inter',sans-serif", fontWeight: 600, fontSize: 12,
+                                            padding: '9px 16px',
+                                            background: 'transparent',
+                                            border: '1px solid var(--px-border)',
+                                            borderRadius: 999,
+                                            color: 'var(--px-white)',
+                                            cursor: 'pointer',
+                                            transition: 'border-color 0.15s ease, background 0.15s ease',
+                                        }}
+                                        onMouseEnter={e => { e.currentTarget.style.borderColor = 'var(--px-border-glow)'; }}
+                                        onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--px-border)'; }}
+                                    >
+                                        {t.env.button(deploy.envCount)}
+                                    </button>
+                                )}
                                 <button
                                     onClick={() => handleDelete(deploy.subdomain)}
                                     disabled={deleting === deploy.subdomain}
@@ -777,45 +806,6 @@ export default function Dashboard() {
                                             </div>
                                         );
                                     })()}
-                                </div>
-                            )}
-
-                            {deploy.userEnv && deploy.userEnv.length > 0 && (
-                                <div style={{ width: '100%', marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--px-border)' }}>
-                                    <button
-                                        onClick={() => setShowEnv(prev => ({ ...prev, [deploy.subdomain]: !prev[deploy.subdomain] }))}
-                                        style={{
-                                            fontFamily: "'Inter',sans-serif", fontWeight: 600, fontSize: 11,
-                                            padding: '7px 14px',
-                                            border: '1px solid var(--px-border)', borderRadius: 999,
-                                            background: 'transparent', color: 'var(--px-muted)', cursor: 'pointer',
-                                            
-                                            transition: 'border-color 0.15s ease, color 0.15s ease',
-                                        }}
-                                        onMouseEnter={e => { e.currentTarget.style.borderColor = 'var(--px-border-glow)'; e.currentTarget.style.color = 'var(--px-white)'; }}
-                                        onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--px-border)'; e.currentTarget.style.color = 'var(--px-muted)'; }}
-                                    >
-                                        {showEnv[deploy.subdomain] ? dash.env_hide(deploy.userEnv.length) : dash.env_show(deploy.userEnv.length)}
-                                    </button>
-
-                                    {showEnv[deploy.subdomain] && (
-                                        <div style={{ marginTop: 10, border: '1px solid var(--px-border)', borderRadius: 'var(--px-radius)' }}>
-                                            {deploy.userEnv.map((v, i) => {
-                                                const [key, ...rest] = v.split('=');
-                                                return (
-                                                    <div key={i} style={{
-                                                        display: 'grid', gridTemplateColumns: '1fr 2fr',
-                                                        gap: 8, padding: '8px 14px',
-                                                        borderBottom: i < deploy.userEnv.length - 1 ? '1px solid var(--px-border)' : 'none',
-                                                        fontFamily: "'JetBrains Mono',monospace", fontSize: 12,
-                                                    }}>
-                                                        <span style={{ color: 'var(--px-muted)', wordBreak: 'break-all' }}>{key}</span>
-                                                        <span style={{ color: 'var(--px-white)', wordBreak: 'break-all' }}>{rest.join('=')}</span>
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
                                 </div>
                             )}
 
