@@ -850,6 +850,65 @@ function readRepoCompose(repoPath) {
         : { file, compose: null, reason: result.reason };
 }
 
+// ==========================================
+// --- DIRECTORIO RAÍZ (qué carpeta del repo se despliega, como en Vercel) ---
+// ==========================================
+// rootDir viaja así: formulario → POST /deploy → etiqueta deploy.rootDir del contenedor →
+// Redeploy y webhook. null = deploy anterior a esta función (sin etiqueta): se mantiene la
+// detección automática de siempre, donde una subcarpeta con Dockerfile gana a la raíz.
+
+function normalizeRootDir(input) {
+    let p = String(input ?? '.').trim().replace(/\\/g, '/');
+    p = p.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+    if (p === '' || p === '.') return '.';
+    if (p.length > 200) throw new Error('Directorio raíz inválido (demasiado largo)');
+    if (!/^[a-zA-Z0-9._\-/]+$/.test(p)) throw new Error('Directorio raíz inválido (caracteres no permitidos)');
+    if (p.startsWith('/') || p.split('/').includes('..')) throw new Error('Directorio raíz inválido');
+    const normalized = path.posix.normalize(p);
+    return normalized === '' ? '.' : normalized;
+}
+
+// Carpeta real dentro del clon; un symlink del repo no puede sacarla fuera de él
+function resolveAppDir(repoDir, rootDir) {
+    const realRepo = fs.realpathSync(repoDir);
+    if (rootDir === '.') return realRepo;
+    const appDir = path.resolve(realRepo, rootDir);
+    if (!fs.existsSync(appDir)) throw new Error(`La carpeta "${rootDir}" no existe en el repo`);
+    const realApp = fs.realpathSync(appDir);
+    if (realApp !== realRepo && !realApp.startsWith(realRepo + path.sep)) {
+        throw new Error('Directorio raíz fuera del repositorio');
+    }
+    if (!fs.statSync(realApp).isDirectory()) throw new Error(`"${rootDir}" no es una carpeta`);
+    return realApp;
+}
+
+// Archivos que hacen de una carpeta una app desplegable (los mismos que usa /deploy/inspect)
+const ROOT_DIR_MARKERS = ['Dockerfile', 'package.json', 'requirements.txt', 'pyproject.toml', 'pubspec.yaml', 'pom.xml', 'index.html'];
+
+function readPackageJson(dir) {
+    try { return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch { return null; }
+}
+
+// ¿La carpeta es una app por sí misma? Un package.json con "workspaces" es la raíz de un
+// monorepo, no una app: ahí siguen mandando las subcarpetas (modo doble).
+function dirIsProject(dir) {
+    return ROOT_DIR_MARKERS.some(f => {
+        if (!fs.existsSync(path.join(dir, f))) return false;
+        return f !== 'package.json' || !readPackageJson(dir)?.workspaces;
+    });
+}
+
+// Subcarpetas directas que también son apps (solo para avisarlo en el log; no escribe nada)
+function findOrphanCandidates(dir) {
+    try {
+        return fs.readdirSync(dir, { withFileTypes: true })
+            .filter(e => e.isDirectory() && !IGNORED_DIRS.has(e.name.toLowerCase()) && !e.name.startsWith('.'))
+            .map(e => e.name)
+            .filter(name => dirIsProject(path.join(dir, name)))
+            .sort();
+    } catch { return []; }
+}
+
 // Solo informativo: StarDest no levanta todos los servicios del compose
 function composeServicesNotice(compose) {
     const names = Object.keys(compose.services);
@@ -1023,7 +1082,9 @@ function detectPortFromDockerfile(dockerfilePath) {
     return match ? match[1] : null;
 }
 
-function resolveMultiServiceDeploy(repoPath, compose) {
+// skipOrphans: la carpeta elegida ya es una app; sus subcarpetas con Dockerfile no se toman
+// en su lugar (lo que pasaba con index.html en la raíz + backend/: salía el backend)
+function resolveMultiServiceDeploy(repoPath, compose, { skipOrphans = false } = {}) {
     const appServices = findAppServices(compose);
 
     // Clasificar los servicios que sí están en el compose
@@ -1051,7 +1112,7 @@ function resolveMultiServiceDeploy(repoPath, compose) {
     });
 
     // Buscar carpetas huérfanas con Dockerfile que no estén en el compose
-    const orphanDirs = findOrphanServiceDirs(repoPath, compose);
+    const orphanDirs = skipOrphans ? [] : findOrphanServiceDirs(repoPath, compose);
     for (const orphan of orphanDirs) {
         const dockerfileContent = fs.readFileSync(orphan.dockerfilePath, 'utf8');
         const role = classifyService(orphan.dirName, {}, dockerfileContent);
@@ -1443,7 +1504,9 @@ async function migrateEnvLabels() {
     fs.writeFileSync(done, new Date().toISOString());
 }
 
-async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath) {
+async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, rootDir = null) {
+    // Etiqueta solo si el usuario eligió carpeta (ver deployApp)
+    const rootLabel = rootDir ? { "deploy.rootDir": rootDir } : {};
     const { backend, frontend } = deployPlan;
     const userEnv = getDeployEnv(subdomain);
     const backendImageName = `user-app-${subdomain.toLowerCase()}-backend`;
@@ -1540,6 +1603,7 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             "deploy.role": "backend",
             "deploy.branch": branch || "main",
             "deploy.repo": repoUrl,
+            ...rootLabel,
             "deploy.timestamp": new Date().toISOString(),
             "deploy.userId": userId || 'anonymous',
             "deploy.userEmail": userEmail || 'anonymous',
@@ -1584,6 +1648,7 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             "deploy.role": "frontend",
             "deploy.branch": branch || "main",
             "deploy.repo": repoUrl,
+            ...rootLabel,
             "deploy.timestamp": new Date().toISOString(),
             "deploy.userId": userId || 'anonymous',
             "deploy.userEmail": userEmail || 'anonymous',
@@ -2187,13 +2252,20 @@ function runExclusiveFlutterBuild(subdomain, task) {
     return run;
 }
 
-async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userEmail = 'anonymous') {
+// rootDir: carpeta del repo a desplegar ('.', 'backend', 'apps/web'…). null = deploy anterior
+// al Directorio raíz: raíz del repo con la detección automática de siempre.
+async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userEmail = 'anonymous', rootDir = null) {
     // Única fuente de las variables: el formulario, el Redeploy y el webhook ya no las pasan
     const userEnv = getDeployEnv(subdomain);
     const tempDir = path.join(__dirname, 'temp');
     if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir);
 
-    const repoPath = path.join(tempDir, subdomain);
+    // clonePath: el repo completo. repoPath: la carpeta que se despliega (= clonePath si es '.');
+    // desde que se resuelve, la detección de stack, el Dockerfile y el contexto del build usan solo repoPath
+    const clonePath = path.join(tempDir, subdomain);
+    let repoPath = clonePath;
+    const explicitRoot = rootDir !== null && rootDir !== undefined;
+    if (explicitRoot) rootDir = normalizeRootDir(rootDir);
     const imageName = `user-app-${subdomain.toLowerCase()}`;
 
     try {
@@ -2205,9 +2277,9 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
 
         console.log(`Clonando ${repoUrl}...`);
         deployLog(subdomain, 'info', `Clonando repositorio...`);
-        if (fs.existsSync(repoPath)) {
+        if (fs.existsSync(clonePath)) {
             console.log(`Limpiando directorio temporal anterior...`);
-            fs.rmSync(repoPath, { recursive: true, force: true });
+            fs.rmSync(clonePath, { recursive: true, force: true });
         }
 
         const cloneOptions = ['--depth', '1', '--recurse-submodules'];
@@ -2233,7 +2305,7 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
         }
 
         try {
-            await git.clone(cloneUrl, repoPath, cloneOptions);
+            await git.clone(cloneUrl, clonePath, cloneOptions);
         } catch (cloneError) {
             const msg = cloneError.message || '';
             const isAuthError = /Authentication failed|could not read Username|Repository not found|invalid credentials|\b403\b|\b401\b/.test(msg);
@@ -2249,6 +2321,10 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
 
             throw cloneError;
         }
+
+        // A partir de aquí todo trabaja dentro de la carpeta elegida
+        repoPath = resolveAppDir(clonePath, explicitRoot ? rootDir : '.');
+        if (explicitRoot) deployLog(subdomain, 'info', `Directorio raíz: ${rootDir}`);
 
         const hasDockerfile = fs.existsSync(path.join(repoPath, 'Dockerfile'));
         const nextConfigFileNames = ['next.config.js', 'next.config.ts', 'next.config.mjs'];
@@ -2303,10 +2379,22 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
             const notice = composeServicesNotice(compose);
             if (notice) deployLog(subdomain, 'info', notice);
         }
-        const deployPlan = resolveMultiServiceDeploy(repoPath, compose);
+        // Con Directorio raíz elegido y una app en esa carpeta, se despliega esa app: sus subcarpetas
+        // con Dockerfile ya no la reemplazan. Los deploys anteriores (sin rootDir) siguen igual.
+        const skipOrphans = explicitRoot && dirIsProject(repoPath);
+        const deployPlan = resolveMultiServiceDeploy(repoPath, compose, { skipOrphans });
+        if (skipOrphans) {
+            const others = findOrphanCandidates(repoPath);
+            if (others.length) {
+                const where = (d) => (rootDir === '.' ? d : `${rootDir}/${d}`);
+                deployLog(subdomain, 'info', `Este repo tiene más apps (${others.map(d => where(d) + '/').join(', ')}). `
+                    + `Para desplegarlas, crea otro deploy con Directorio raíz = ${where(others[0])}`);
+            }
+        }
 
         // Compose inservible y nada más que desplegar: error claro en vez de dejar que Buildpacks falle sin explicación
-        const BUILDPACK_MARKERS = ['go.mod', 'Gemfile', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'Cargo.toml', 'composer.json', 'Procfile', 'project.toml'];
+        const BUILDPACK_MARKERS = ['go.mod', 'Gemfile', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'Cargo.toml', 'composer.json',
+            'Procfile', 'project.toml', 'setup.py', 'Pipfile', 'pyproject.toml'];
         const hasOtherStack = hasDockerfile || isNextJs || isVite || isPython || isNode || dartProject || hasIndexHtml || hasPhpFiles
             || BUILDPACK_MARKERS.some(f => fs.existsSync(path.join(repoPath, f)))
             || fs.readdirSync(repoPath).some(f => /\.(csproj|fsproj)$/.test(f));
@@ -2316,12 +2404,17 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
             deployLog(subdomain, 'error', `❌ ${msg}`);
             throw new Error(msg);
         }
+        if (!deployPlan && !hasOtherStack) {
+            const msg = `No se detectó ningún proyecto desplegable en "${explicitRoot ? rootDir : '.'}"`;
+            deployLog(subdomain, 'error', `❌ ${msg}`);
+            throw new Error(msg);
+        }
 
         // PASO 3 — Detectar base de datos (la provisión ocurre más abajo, salvo en modo dual)
         const dbType = detectDatabase(repoPath);
 
         if (deployPlan && deployPlan.mode === 'dual') {
-            return await deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath);
+            return await deployDualService(deployPlan, subdomain, branch, repoUrl, userId, userEmail, dbType, repoPath, explicitRoot ? rootDir : null);
         }
 
         // Si es modo 'single', adaptar a la variable monorepoApp existente para no romper monorepo-compose.md
@@ -2691,10 +2784,12 @@ EXPOSE ${appPort}
         }
 
         console.log(`Limpiando versiones anteriores...`);
+        // También los de modo doble: al cambiar el Directorio raíz, un deploy frontend+backend
+        // puede pasar a ser uno solo, y sus routers de Traefik seguirían respondiendo
         const containers = await docker.listContainers({ all: true });
-        const existing = containers.find(c => c.Names.includes(`/container-${subdomain}`));
-        if (existing) {
-            await docker.getContainer(existing.Id).remove({ force: true });
+        for (const suffix of ['', '-backend', '-frontend']) {
+            const existing = containers.find(c => c.Names.includes(`/container-${subdomain}${suffix}`));
+            if (existing) await docker.getContainer(existing.Id).remove({ force: true });
         }
 
         console.log(`Lanzando contenedor en la red de Traefik...`);
@@ -2779,6 +2874,8 @@ EXPOSE ${appPort}
                 "deploy.port": appPort,
                 "deploy.branch": branch || "main",
                 "deploy.repo": repoUrl,
+                // Solo si se eligió: sin la etiqueta, Redeploy y webhook mantienen la detección de antes
+                ...(explicitRoot ? { "deploy.rootDir": rootDir } : {}),
                 "deploy.timestamp": new Date().toISOString(),
                 "deploy.userId": userId,
                 "deploy.userEmail": userEmail,
@@ -2873,12 +2970,29 @@ app.post('/deploy', requireAuth, async (req, res) => {
         if (problems.length) return res.status(400).json({ status: 'error', details: problems[0] });
     }
 
+    // Directorio raíz: se valida antes de clonar o construir nada
+    let rootDir = null;
+    if (req.body.rootDir !== undefined && req.body.rootDir !== null) {
+        try { rootDir = normalizeRootDir(req.body.rootDir); }
+        catch (e) { return res.status(400).json({ status: 'error', error: e.message, details: e.message }); }
+    }
+
     // Un subdominio ajeno no se puede pisar: además de su app, se usarían sus variables guardadas
     const ownContainers = await docker.listContainers({ all: true });
+    const subdomainNames = [`/container-${subdomain}`, `/container-${subdomain}-backend`, `/container-${subdomain}-frontend`];
     const taken = ownContainers.find(c =>
-        c.Names.some(n => [`/container-${subdomain}`, `/container-${subdomain}-backend`, `/container-${subdomain}-frontend`].includes(n)) &&
+        c.Names.some(n => subdomainNames.includes(n)) &&
         c.Labels['deploy.userId'] !== String(userId));
     if (taken) return res.status(403).json({ status: 'error', code: 'SUBDOMAIN_TAKEN', details: 'Ese subdominio pertenece a otro usuario' });
+
+    // Redeploy sin rootDir (botón del Dashboard): el que ya tenía. Sin etiqueta = deploy anterior
+    // a esta función, que sigue con la detección automática de siempre.
+    if (rootDir === null) {
+        const current = ownContainers.find(c => c.Names.some(n => subdomainNames.includes(n)) && c.Labels['deploy.rootDir']);
+        if (current) {
+            try { rootDir = normalizeRootDir(current.Labels['deploy.rootDir']); } catch { rootDir = null; }
+        }
+    }
     // Variables guardadas de otro usuario sin contenedor (p. ej. su primer deploy falló): no se heredan
     const storedEnv = readEnvStore()[subdomain];
     if (storedEnv && storedEnv.userId !== String(userId)) deleteDeployEnv(subdomain);
@@ -2923,7 +3037,7 @@ app.post('/deploy', requireAuth, async (req, res) => {
     startDeployTracking(userId);
     try {
         if (userEnv) setDeployEnv(subdomain, userId, userEnv);
-        const url = await deployApp(repoUrl, subdomain, actualBranch, userId, userEmail);
+        const url = await deployApp(repoUrl, subdomain, actualBranch, userId, userEmail, rootDir);
         saveDeployment(repoUrl, actualBranch, subdomain);
         logger.info({
             event: 'deploy_success',
@@ -2995,6 +3109,145 @@ app.get('/github/branches', requireAuth, async (req, res) => {
         res.json({ status: 'success', branches: data.map(b => b.name) });
     } catch (error) {
         res.status(502).json({ status: 'error', message: 'No se pudo contactar a GitHub', details: error.message });
+    }
+});
+
+// 1b'. POST /deploy/inspect — carpetas candidatas para el Directorio raíz, sin clonar:
+// lee el árbol del repo con la API de GitHub (con el token del usuario si lo conectó).
+// Si algo falla o el árbol viene truncado: { candidates: [] } y el usuario escribe la carpeta.
+const INSPECT_IGNORED = new Set(['node_modules', '.git', 'dist', 'build', '.github']);
+const INSPECT_MARKERS = new Set(ROOT_DIR_MARKERS);
+const FRONTEND_DEPS = ['next', 'nuxt', '@angular/core', '@sveltejs/kit', 'astro', 'vite', 'react-scripts', 'react', 'vue', 'svelte', 'preact', 'solid-js'];
+const BACKEND_DEPS = ['@nestjs/core', 'express', 'fastify', 'koa', '@hapi/hapi', 'hono'];
+const INSPECT_MAX_BLOBS = 25;
+
+// El mismo límite de ritmo que /deploy no sirve aquí (contaría como deploys hechos): uno propio
+const inspectLimiter = rateLimit({
+    windowMs: 60 * 1000, max: 20,
+    keyGenerator: (req) => (req.user?.id ? `u:${req.user.id}` : ipKeyGenerator(req.headers['cf-connecting-ip'] || req.ip)),
+    standardHeaders: true, legacyHeaders: false,
+    message: { candidates: [], error: 'Demasiadas consultas, espera un minuto' },
+});
+
+async function githubJson(pathname, token) {
+    const r = await fetch(`https://api.github.com${pathname}`, {
+        headers: {
+            'User-Agent': 'StarDest',
+            Accept: 'application/vnd.github+json',
+            ...(token ? { Authorization: `token ${token}` } : {}),
+        },
+        signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) throw new Error(`GitHub respondió ${r.status}`);
+    return r.json();
+}
+
+// files: Map(nombre → entrada del árbol); contents: { nombre: texto }
+function classifyInspectDir(files, contents) {
+    let pkg = null;
+    try { pkg = contents['package.json'] ? JSON.parse(contents['package.json']) : null; } catch { pkg = null; }
+    const deps = pkg ? Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }) : [];
+    const front = FRONTEND_DEPS.find(d => deps.includes(d));
+    const back = BACKEND_DEPS.find(d => deps.includes(d));
+    const py = `${contents['requirements.txt'] || ''}\n${contents['pyproject.toml'] || ''}`;
+    const pyBack = (py.match(/\b(fastapi|flask|django)\b/i) || [])[1]?.toLowerCase();
+    const exposes = /^\s*EXPOSE\s+\d+/im.test(contents['Dockerfile'] || '');
+    const markers = ROOT_DIR_MARKERS.filter(n => files.has(n));
+
+    let kind = 'unknown';
+    if (front) kind = 'frontend';
+    else if (back || pyBack || exposes) kind = 'backend';
+    else if (markers.length === 1 && markers[0] === 'index.html') kind = 'static';
+
+    const hint = markers.map(n => {
+        if (n === 'package.json' && (front || back)) return `package.json (${front || back})`;
+        if ((n === 'requirements.txt' || n === 'pyproject.toml') && pyBack) return `${n} (${pyBack})`;
+        return n;
+    }).join(', ');
+    return { kind, hint, workspaces: !!pkg?.workspaces };
+}
+
+app.post('/deploy/inspect', requireAuth, inspectLimiter, async (req, res) => {
+    const empty = () => res.json({ candidates: [] });
+    const { repo, branch } = req.body || {};
+    const m = String(repo || '').trim().match(/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/);
+    if (!m || !branch || typeof branch !== 'string' || branch.length > 255) return empty();
+    const [, owner, name] = m;
+    const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+    const token = getUserToken(req.user.id);
+
+    try {
+        const tree = await githubJson(`${base}/git/trees/${encodeURIComponent(branch)}?recursive=1`, token);
+        if (!Array.isArray(tree.tree) || tree.truncated) return empty();
+
+        // Carpetas hasta profundidad 2 ('.', 'x', 'x/y') con alguno de los archivos que marcan una app
+        const dirs = new Map();
+        let composeEntry = null;
+        for (const e of tree.tree) {
+            if (e.type !== 'blob') continue;
+            const parts = e.path.split('/');
+            const file = parts.pop();
+            if (parts.length > 2 || parts.some(p => INSPECT_IGNORED.has(p))) continue;
+            if (parts.length === 0 && COMPOSE_NAMES.includes(file) && !composeEntry) composeEntry = e;
+            if (!INSPECT_MARKERS.has(file)) continue;
+            const dir = parts.length ? parts.join('/') : '.';
+            if (!dirs.has(dir)) dirs.set(dir, new Map());
+            dirs.get(dir).set(file, e);
+        }
+
+        // Una subcarpeta de otra app (frontend/public/index.html, backend/src/...) es parte de ella
+        const isApp = (dir) => dirs.has(dir) && ['package.json', 'Dockerfile', 'requirements.txt', 'pyproject.toml', 'pubspec.yaml', 'pom.xml'].some(f => dirs.get(dir).has(f));
+        for (const dir of [...dirs.keys()]) {
+            if (dir === '.') continue;
+            const parts = dir.split('/');
+            const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'));
+            const parentIsApp = parents.some(isApp) || (isApp('.') && dirs.get(dir).size === 1 && dirs.get(dir).has('index.html'));
+            if (parentIsApp) dirs.delete(dir);
+        }
+
+        // Contenido de los archivos que deciden el tipo (pocos y pequeños)
+        const wanted = [];
+        for (const [dir, files] of dirs) {
+            for (const f of ['package.json', 'requirements.txt', 'pyproject.toml', 'Dockerfile']) {
+                const e = files.get(f);
+                if (e && (e.size || 0) <= 200 * 1024) wanted.push({ dir, f, sha: e.sha });
+            }
+        }
+        if (composeEntry && (composeEntry.size || 0) <= 200 * 1024) wanted.unshift({ dir: '.', f: 'compose', sha: composeEntry.sha });
+        const contents = {};
+        await Promise.all(wanted.slice(0, INSPECT_MAX_BLOBS).map(async ({ dir, f, sha }) => {
+            try {
+                const blob = await githubJson(`${base}/git/blobs/${sha}`, token);
+                const text = blob.encoding === 'base64' ? Buffer.from(blob.content, 'base64').toString('utf8') : String(blob.content || '');
+                (contents[dir] ||= {})[f] = text;
+            } catch { /* sin contenido: el tipo queda en 'unknown' */ }
+        }));
+
+        const candidates = [];
+        let rootWorkspaces = false;
+        for (const [dir, files] of dirs) {
+            const info = classifyInspectDir(files, contents[dir] || {});
+            if (dir === '.' && info.workspaces) { rootWorkspaces = true; continue; } // raíz de monorepo, no una app
+            candidates.push({ path: dir, kind: info.kind, hint: info.hint });
+        }
+
+        // La raíz sin app propia pero con varias apps dentro: '.' = detección automática (frontend + backend juntos)
+        if (!candidates.some(c => c.path === '.')) {
+            const topLevel = candidates.filter(c => !c.path.includes('/'));
+            const compose = contents['.']?.compose ? loadCompose(contents['.'].compose) : null;
+            const composeApps = compose?.ok ? findAppServices(compose.doc).map(s => s.name) : [];
+            if (composeApps.length || topLevel.length >= 2 || (rootWorkspaces && topLevel.length)) {
+                const parts = composeApps.length ? composeApps : topLevel.map(c => c.path);
+                candidates.push({ path: '.', kind: 'monorepo', hint: `${parts.join(' + ')} en un solo subdominio` });
+            }
+        }
+
+        candidates.sort((a, b) => (a.path === '.' ? -1 : b.path === '.' ? 1 : a.path.localeCompare(b.path)));
+        res.set('Cache-Control', 'no-store');
+        res.json({ candidates });
+    } catch (e) {
+        console.warn(`[Inspect] ${owner}/${name}#${branch}: ${e.message}`);
+        empty();
     }
 });
 
@@ -3233,7 +3486,7 @@ async function runWebhookRedeploy(job) {
         }
         recordDeployEvent('webhook', { subdomain, userId: job.userId, userEmail: job.userEmail, repoUrl: job.repoUrl, branch: job.branch });
         // Conserva el dueño del contenedor actual; las variables las lee deployApp del almacén
-        await deployApp(job.repoUrl, subdomain, job.branch, job.userId, job.userEmail);
+        await deployApp(job.repoUrl, subdomain, job.branch, job.userId, job.userEmail, job.rootDir);
         recordDeployEvent('success', { subdomain, userId: job.userId, userEmail: job.userEmail, repoUrl: job.repoUrl, source: 'webhook' });
         console.log(`[Webhook] ${subdomain} actualizado con éxito`);
     } catch (e) {
@@ -3283,6 +3536,7 @@ app.post('/webhook', async (req, res) => {
                 branch,
                 userId: L['deploy.userId'] || 'anonymous',
                 userEmail: L['deploy.userEmail'] || 'anonymous',
+                rootDir: L['deploy.rootDir'] || null, // la carpeta elegida, no la raíz
             });
         }
 
@@ -3466,6 +3720,7 @@ app.get('/deploys', requireAuth, async (req, res) => {
                     status: c.State,
                     branch: labels['deploy.branch'] || 'unknown',
                     repo: labels['deploy.repo'] || 'unknown',
+                    rootDir: labels['deploy.rootDir'] || '.',
                     deployedAt: labels['deploy.timestamp'] || 'unknown',
                     userId: labels['deploy.userId'] || 'unknown',
                     userEmail: labels['deploy.userEmail'] || 'unknown',
@@ -3574,9 +3829,15 @@ const NGINX_CONFIGS_DIR = path.join(DEPLOYS_DIR, 'nginx_configs');
 const STATIC_PROJECTS_FILE = path.join(DEPLOYS_DIR, 'static_projects.json');
 const WEBHOOK_URL = process.env.WEBHOOK_URL || 'http://host.docker.internal:9000/hooks/deploy-static';
 
+// root_dir: carpeta del repo donde corre build_cmd y dentro de la cual se resuelve output_dir.
+// Los registros anteriores no lo tienen: "." (la raíz, como hasta ahora).
 function readStaticProjects() {
     if (!fs.existsSync(STATIC_PROJECTS_FILE)) return {};
-    try { return JSON.parse(fs.readFileSync(STATIC_PROJECTS_FILE, 'utf8')); }
+    try {
+        const projects = JSON.parse(fs.readFileSync(STATIC_PROJECTS_FILE, 'utf8'));
+        for (const p of Object.values(projects)) if (p && typeof p === 'object' && !p.root_dir) p.root_dir = '.';
+        return projects;
+    }
     catch (e) { return {}; }
 }
 
@@ -3616,8 +3877,11 @@ app.post('/api/static-projects', async (req, res) => {
     if (!siteRegex.test(site) || site.length > 40) {
         return res.status(400).json({ status: 'error', message: 'Nombre de sitio inválido' });
     }
+    let root_dir;
+    try { root_dir = normalizeRootDir(req.body.root_dir); }
+    catch (e) { return res.status(400).json({ status: 'error', message: e.message }); }
     const projects = readStaticProjects();
-    projects[site] = { repo, branch, build_cmd, output_dir };
+    projects[site] = { repo, branch, root_dir, build_cmd, output_dir };
     writeStaticProjects(projects);
     console.log(`[Static] Proyecto registrado: ${site} → ${repo}`);
 
@@ -3753,7 +4017,7 @@ app.post('/deploy/upload', upload.single('file'), async (req, res) => {
         }
 
         const projects = readStaticProjects();
-        projects[subdomain] = { repo: 'zip-upload', branch: 'upload', build_cmd: '', output_dir: '' };
+        projects[subdomain] = { repo: 'zip-upload', branch: 'upload', root_dir: '.', build_cmd: '', output_dir: '' };
         writeStaticProjects(projects);
 
         await reloadNginx();

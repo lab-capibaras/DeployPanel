@@ -113,6 +113,22 @@ const en = {
       submit:           'Review Deployment',
     },
 
+    root: {
+      label:       'Root directory',
+      placeholder: '.',
+      placeholder_many: 'e.g. backend or apps/web',
+      root_name:   './ (root)',
+      detect:      'Detect folders',
+      detecting:   'Searching…',
+      choose:      'Choose which folder to deploy…',
+      none:        'No folders detected: type the path yourself (. is the repo root).',
+      found:       (n) => `${n} folder${n === 1 ? '' : 's'} with an app`,
+      help:        'If your repo has a frontend and a backend, create one deploy for each, with its own subdomain.',
+      must_choose: 'This repo has several apps: choose which one to deploy.',
+      invalid:     'Invalid path: use something like backend or apps/web (no .. or leading /).',
+      kinds:       { frontend: 'frontend', backend: 'backend', static: 'static site', monorepo: 'whole repo', unknown: 'app' },
+    },
+
     validation: {
       required:    'Subdomain is required',
       invalid:     'Lowercase letters, numbers and hyphens only. Cannot start or end with a hyphen.',
@@ -127,6 +143,7 @@ const en = {
       sub:     'Confirm parameters before launching',
       repo:    'Repository',
       branch:  'Branch',
+      root_dir: 'Root directory',
       url:     'Production URL',
       edit:    'Edit',
       confirm: 'Confirm & Deploy',
@@ -248,6 +265,7 @@ const en = {
     loading:      'Loading...',
     projects_one: 'active project',
     projects_many:'active projects',
+    root_dir:     'Folder',
     new_deploy:   '+ New Deploy',
     empty:        "You don't have any deploys yet",
     create_first: 'Create your first deploy →',

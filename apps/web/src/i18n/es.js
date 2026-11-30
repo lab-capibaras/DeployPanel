@@ -113,6 +113,22 @@ const es = {
       submit:           'Revisar Despliegue',
     },
 
+    root: {
+      label:       'Directorio raíz',
+      placeholder: '.',
+      placeholder_many: 'p. ej. backend o apps/web',
+      root_name:   './ (raíz)',
+      detect:      'Detectar carpetas',
+      detecting:   'Buscando…',
+      choose:      'Elige qué carpeta desplegar…',
+      none:        'No se detectaron carpetas: escribe la ruta a mano (. es la raíz del repo).',
+      found:       (n) => `${n} carpeta${n === 1 ? '' : 's'} con una app`,
+      help:        'Si tu repo tiene frontend y backend, haz un deploy para cada uno con su propio subdominio.',
+      must_choose: 'Este repo tiene varias apps: elige cuál desplegar.',
+      invalid:     'Ruta inválida: usa algo como backend o apps/web (sin .. ni / al inicio).',
+      kinds:       { frontend: 'frontend', backend: 'backend', static: 'sitio estático', monorepo: 'todo el repo', unknown: 'app' },
+    },
+
     validation: {
       required:    'El subdominio es obligatorio',
       invalid:     'Solo letras minúsculas, números y guiones. No puede empezar ni terminar con guión.',
@@ -127,6 +143,7 @@ const es = {
       sub:     'Confirma los parámetros antes de iniciar',
       repo:    'Repositorio',
       branch:  'Rama',
+      root_dir: 'Directorio raíz',
       url:     'URL de producción',
       edit:    'Editar',
       confirm: 'Confirmar y Desplegar',
@@ -247,6 +264,7 @@ const es = {
     loading:      'Cargando...',
     projects_one: 'proyecto activo',
     projects_many:'proyectos activos',
+    root_dir:     'Carpeta',
     new_deploy:   '+ Nuevo Deploy',
     empty:        'No tienes deploys aún',
     create_first: 'Crear tu primer deploy →',

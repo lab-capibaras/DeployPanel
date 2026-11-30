@@ -9,7 +9,11 @@ import DeployLogs from '../components/DeployLogs';
 import VideoBackground from '../components/VideoBackground';
 import RocketLaunch from '../components/RocketLaunch';
 import EnvEditor from '../components/EnvEditor';
+import RootDirPicker from '../components/RootDirPicker';
 import { toPayload } from '../lib/envRows';
+
+// Mismas reglas que normalizeRootDir en el builder (que es quien decide)
+const validRootDir = (v) => v === '.' || (/^[a-zA-Z0-9._\-/]+$/.test(v) && !v.startsWith('/') && !v.split('/').includes('..'));
 
 
 /** Lightweight hook: re-renders when theme/lang changes */
@@ -32,6 +36,12 @@ export default function Deploy() {
   const [branches, setBranches] = useState([]);
   const [loadingBranches, setLoadingBranches] = useState(false);
   const [envRows, setEnvRows] = useState([]);
+  // Directorio raíz: '' = sin elegir (pasa cuando el repo tiene varias apps)
+  const [rootDir, setRootDir] = useState('.');
+  const [rootCandidates, setRootCandidates] = useState(null); // null = sin detectar
+  const [inspecting, setInspecting] = useState(false);
+  const [rootDirError, setRootDirError] = useState('');
+  const inspectSeq = useRef(0); // descarta respuestas de un repo/rama que ya no es el actual
   // states: 'form' | 'confirm' | 'progress' | 'success' | 'error'
   const [phase, setPhase] = useState('form');
   const [errorMessage, setErrorMessage] = useState('');
@@ -85,6 +95,33 @@ export default function Deploy() {
     return match ? { owner: match[1], repo: match[2] } : null;
   };
 
+  // Carpetas candidatas del repo (sin clonar). Con varias, ninguna queda elegida: decide el usuario.
+  const runInspect = async (repoUrl, branch) => {
+    if (!parseGithubUrl(repoUrl) || !branch) return;
+    const seq = ++inspectSeq.current;
+    setInspecting(true);
+    setRootDirError('');
+    try {
+      const res = await fetch('/api/deploy/inspect', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: repoUrl, branch }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (seq !== inspectSeq.current) return;
+      const list = Array.isArray(data.candidates) ? data.candidates : [];
+      setRootCandidates(list);
+      if (list.length > 1) setRootDir('');
+      else if (list.length === 1) setRootDir(list[0].path);
+      else setRootDir(prev => prev || '.');
+    } catch {
+      if (seq === inspectSeq.current) setRootCandidates([]);
+    } finally {
+      if (seq === inspectSeq.current) setInspecting(false);
+    }
+  };
+
   const loadBranches = async (urlOverride, preferredBranch) => {
     const repoUrl = urlOverride ?? formData.repoUrl;
     if (!repoUrl.trim()) { showToast(d.validation.no_repo, 'warning'); return; }
@@ -98,9 +135,11 @@ export default function Deploy() {
       const data = await res.json();
       if (!res.ok || data.status !== 'success') throw new Error(data.message || 'Repositorio no encontrado o privado');
       const names = data.branches;
+      const chosen = (preferredBranch && names.includes(preferredBranch)) ? preferredBranch : (names[0] || '');
       setBranches(names);
-      setFormData(f => ({ ...f, branch: (preferredBranch && names.includes(preferredBranch)) ? preferredBranch : (names[0] || '') }));
+      setFormData(f => ({ ...f, branch: chosen }));
       showToast(d.toasts.branches_loaded(names.length), 'success');
+      runInspect(repoUrl, chosen);
     } catch (err) {
       showToast('Error: ' + err.message, 'error');
     } finally {
@@ -152,6 +191,13 @@ export default function Deploy() {
     }
     const err = validateSubdomain(formData.subdomain);
     if (err) { setSubdomainError(err); return; }
+    // Con varias apps en el repo nunca se despliega "la que salga primero"
+    if (rootCandidates?.length > 1 && !rootDir.trim()) {
+      setRootDirError(d.root.must_choose);
+      showToast(d.root.must_choose, 'warning');
+      return;
+    }
+    if (!validRootDir(rootDir.trim() || '.')) { setRootDirError(d.root.invalid); return; }
     setPhase('confirm');
   };
 
@@ -171,7 +217,7 @@ export default function Deploy() {
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ ...formData, ...buildEnvBody() }),
+      body: JSON.stringify({ ...formData, rootDir: rootDir.trim() || '.', ...buildEnvBody() }),
     }).then(async (res) => {
       // 400 = variables inválidas · 429 = rate limit · 503 = deploys en pausa por mantenimiento (Console)
       if (res.status === 400 || res.status === 429 || res.status === 503) {
@@ -214,6 +260,11 @@ export default function Deploy() {
     timerRefs.current.forEach(clearTimeout);
     setFormData({ repoUrl: '', branch: '', subdomain: '' });
     setBranches([]);
+    inspectSeq.current++;
+    setRootDir('.');
+    setRootCandidates(null);
+    setInspecting(false);
+    setRootDirError('');
     setErrorMessage('');
     setSuccessUrl('');
     setSubdomainError('');
@@ -519,7 +570,11 @@ export default function Deploy() {
                       type="text"
                       placeholder={d.form.repo_placeholder}
                       value={formData.repoUrl}
-                      onChange={e => setFormData(f => ({ ...f, repoUrl: e.target.value }))}
+                      onChange={e => {
+                        setFormData(f => ({ ...f, repoUrl: e.target.value }));
+                        // Otro repo: las carpetas detectadas ya no valen
+                        if (rootCandidates) { inspectSeq.current++; setRootCandidates(null); setInspecting(false); setRootDir('.'); }
+                      }}
                       onFocus={(e) => {
                         e.target.style.borderColor = 'var(--px-accent)';
                         e.target.style.boxShadow = '0 0 0 3px var(--px-accent-soft)';
@@ -599,7 +654,11 @@ export default function Deploy() {
                     }}>{d.form.branch_label}</label>
                     <select
                       value={formData.branch}
-                      onChange={e => setFormData(f => ({ ...f, branch: e.target.value }))}
+                      onChange={e => {
+                        const branch = e.target.value;
+                        setFormData(f => ({ ...f, branch }));
+                        runInspect(formData.repoUrl, branch);
+                      }}
                       onFocus={(e) => {
                         e.target.style.borderColor = 'var(--px-accent)';
                         e.target.style.boxShadow = '0 0 0 3px var(--px-accent-soft)';
@@ -626,6 +685,17 @@ export default function Deploy() {
                     </select>
                   </div>
                 )}
+
+                {/* Directorio raíz */}
+                <RootDirPicker
+                  value={rootDir}
+                  onChange={(v) => { setRootDir(v); setRootDirError(''); }}
+                  candidates={rootCandidates}
+                  loading={inspecting}
+                  canDetect={!!parsedRepo && !!formData.branch}
+                  onDetect={() => runInspect(formData.repoUrl, formData.branch)}
+                  error={rootDirError}
+                />
 
                 {/* Subdomain */}
                 <div>
@@ -741,6 +811,7 @@ export default function Deploy() {
                   {[
                     { label: d.confirm.repo,   value: `${parsedRepo?.owner}/${parsedRepo?.repo}` },
                     { label: d.confirm.branch, value: formData.branch },
+                    { label: d.confirm.root_dir, value: rootDir.trim() || '.' },
                     { label: d.confirm.url,    value: `https://${formData.subdomain}.stardest.com`, accent: true },
                   ].map(({ label, value, accent }) => (
                     <div key={label} style={{

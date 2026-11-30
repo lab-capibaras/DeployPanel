@@ -553,6 +553,11 @@ export default function Dashboard() {
                                     <span style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 12, color: 'var(--px-muted)' }}>
                                         {deploy.branch}
                                     </span>
+                                    {deploy.rootDir && deploy.rootDir !== '.' && (
+                                        <span title={dash.root_dir} style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 12, color: 'var(--px-muted)' }}>
+                                            {dash.root_dir}: {deploy.rootDir}/
+                                        </span>
+                                    )}
                                     <span style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 12, color: 'var(--px-muted)' }}>
                                         {timeAgo(deploy.deployedAt, dash)}
                                     </span>
