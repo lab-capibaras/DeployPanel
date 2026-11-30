@@ -1,10 +1,15 @@
-// MySpace.jsx — "Mi espacio": límites y consumo del plan del usuario, sus deploys y sus archivos
+// MySpace.jsx — "Mi espacio": consumo del plan y pestañas Apps | Archivos | Dominios | Bases de datos
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { useTranslation } from '../i18n';
 import VideoBackground from '../components/VideoBackground';
 import FileManager from '../components/FileManager';
+import SpaceApps from '../components/space/SpaceApps';
+import SpaceDomains from '../components/space/SpaceDomains';
+import SpaceDatabases from '../components/space/SpaceDatabases';
+
+const TABS = ['apps', 'files', 'domains', 'databases'];
 
 const GREEN = '#10b981', RED = '#ef4444', AMBER = '#f59e0b';
 const MB = 1024 * 1024;
@@ -42,7 +47,8 @@ export default function MySpace() {
   const [data, setData] = useState(null);
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState('');
-  const [starting, setStarting] = useState(null);
+  const [tab, setTab] = useState('apps');
+  const [domainFocus, setDomainFocus] = useState(null);   // app elegida al pulsar "Dominios" en su tarjeta
   const [reloadKey, setReloadKey] = useState(0);
   const reload = useCallback(() => setReloadKey(k => k + 1), []);
 
@@ -69,18 +75,6 @@ export default function MySpace() {
     return () => { alive = false; clearInterval(id); };
   }, [user, reloadKey]);
 
-  async function start(sub) {
-    setStarting(sub);
-    try {
-      const r = await fetch(`/api/space/deploys/${encodeURIComponent(sub)}/start`, { method: 'POST', credentials: 'include' });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) alert(d.error || `Error ${r.status}`);
-    } finally {
-      setStarting(null);
-      reload();
-    }
-  }
-
   if (loading || !user) return null;
 
   const page = (children) => (
@@ -100,7 +94,7 @@ export default function MySpace() {
   }
   if (!data) return page(<p style={error ? { color: RED } : muted}>{error || t.loading}</p>);
 
-  const { space, usage, deploys } = data;
+  const { space, usage } = data;
   const ramPct = (usage.ramUsedBytes / (space.ramMb * MB)) * 100;
   const diskPct = (usage.diskBytes / (space.diskMb * MB)) * 100;
 
@@ -123,30 +117,28 @@ export default function MySpace() {
         <Meter label={t.disk} pct={diskPct} value={`${Math.round(diskPct)}%`}
           detail={t.disk_detail(fmtBytes(usage.diskBytes), fmtBytes(space.diskMb * MB))} />
         <Meter label={t.deploys} pct={(usage.deploys / space.maxDeploys) * 100} value={`${usage.deploys} / ${space.maxDeploys}`}
-          detail={t.deploys_detail(usage.deploys, space.maxDeploys)} />
+          detail={`${t.domains_quota(usage.domains ?? 0, space.maxDomains)} · ${t.db_quota(usage.databases ?? 0, space.maxDbs)}`} />
       </div>
 
-      <div style={{ ...glass, marginBottom: 32 }}>
-        <div style={{ fontWeight: 700, color: 'var(--px-white)', marginBottom: 12 }}>{t.list_title}</div>
-        {deploys.length === 0 && <p style={{ ...muted, margin: 0 }}>{t.list_empty}</p>}
-        {deploys.map(d => (
-          <div key={d.subdomain} style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', padding: '10px 0', borderTop: '1px solid var(--px-glass-border)' }}>
-            <a href={`https://${d.subdomain}.stardest.com`} target="_blank" rel="noreferrer"
-              style={{ fontWeight: 700, color: 'var(--px-white)', textDecoration: 'none', minWidth: 0, wordBreak: 'break-all' }}>{d.subdomain}</a>
-            <span style={{ ...muted, fontSize: 12 }}>{d.limited ? t.memory(d.memoryMb) : t.unlimited}</span>
-            <span style={{ flex: 1 }} />
-            <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: d.oomKilled ? RED : d.state === 'running' ? GREEN : 'var(--px-muted)' }}>
-              ● {d.oomKilled ? t.oom(d.memoryMb) : d.state === 'running' ? t.running : t.stopped}
-            </span>
-            {d.state !== 'running' && !space.suspended && (
-              <button className="px-btn" style={{ padding: '6px 14px', fontSize: 13 }} disabled={starting === d.subdomain} onClick={() => start(d.subdomain)}>
-                {starting === d.subdomain ? t.starting : t.start}
-              </button>
-            )}
-          </div>
+      <div role="tablist" className="glass" style={{ display: 'flex', gap: 4, padding: 4, borderRadius: 999, marginBottom: 20, width: 'fit-content', maxWidth: '100%', overflowX: 'auto' }}>
+        {TABS.map(id => (
+          <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)} style={{
+            padding: '8px 18px', fontSize: 14, fontWeight: 600, borderRadius: 999, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'inherit',
+            background: tab === id ? 'var(--px-accent)' : 'transparent',
+            color: tab === id ? 'var(--px-accent-fg)' : 'var(--px-muted)',
+          }}>
+            {t.tabs[id]}
+          </button>
         ))}
       </div>
 
+      {tab === 'apps' && (
+        <SpaceApps t={t} suspended={space.suspended} onChange={reload}
+          onGoDomains={(sub) => { setDomainFocus(sub); setTab('domains'); }} />
+      )}
+      {tab === 'domains' && <SpaceDomains t={t} focus={domainFocus} suspended={space.suspended} onChange={reload} />}
+      {tab === 'databases' && <SpaceDatabases t={t} suspended={space.suspended} onChange={reload} />}
+      {tab === 'files' && (
       <FileManager
         base="/space/files"
         rootLabel={t.files_title}
@@ -157,6 +149,7 @@ export default function MySpace() {
           </div>
         )}
       />
+      )}
     </>,
   );
 }

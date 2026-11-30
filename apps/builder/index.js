@@ -1590,6 +1590,23 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
         backendEnv = [...backendEnv, ...mappedEnv];
     }
 
+    // Dominios propios verificados: mismas reglas que en modo simple (websecure + Let's Encrypt).
+    // El frontend recibe el dominio y el backend su /api, igual que en {subdomain}.stardest.com.
+    const dualDomains = Object.entries(readCustomDomains())
+        .filter(([, v]) => v.subdomain === subdomain && v.verified !== false).map(([d]) => d);
+    const domainRouter = (router, rule, service, priority) => ({
+        [`traefik.http.routers.${router}.rule`]: rule,
+        [`traefik.http.routers.${router}.entrypoints`]: 'websecure',
+        [`traefik.http.routers.${router}.tls`]: 'true',
+        [`traefik.http.routers.${router}.tls.certresolver`]: 'letsencrypt',
+        [`traefik.http.routers.${router}.service`]: service,
+        [`traefik.http.routers.${router}.priority`]: priority,
+    });
+    const backendDomainLabels = Object.assign({}, ...dualDomains.map((d, i) =>
+        domainRouter(`${subdomain}-custom-api-${i}`, `Host(\`${d}\`) && PathPrefix(\`/api\`)`, `${subdomain}-backend`, '30')));
+    const frontendDomainLabels = Object.assign({}, ...dualDomains.map((d, i) =>
+        domainRouter(`${subdomain}-custom-${i}`, `Host(\`${d}\`)`, `${subdomain}-frontend`, '20')));
+
     // 6. Lanzar contenedor BACKEND con PathPrefix /api
     let backendPort = backend.port || '80';
     // PORT del usuario: Traefik apunta a ese puerto (si no, el backend escucharía en otro y daría 502)
@@ -1623,6 +1640,7 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
                 "deploy.db.adminerUrl": dbCredentials.adminerUrl || '',
             } : {}),
             ...backendLimits.labels,
+            ...backendDomainLabels,
         },
         HostConfig: {
             NetworkMode: "deploys_internal_network",
@@ -1631,6 +1649,7 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             ...backendLimits.host,
         }
     });
+    if (spacePlan) await attachToSpaceNetwork(userId, backendContainer.id).catch(e => console.warn(`[Spaces] red privada: ${e.message}`));
     await backendContainer.start();
     console.log(`[Dual] ✓ Backend desplegado en ${subdomain}.stardest.com/api`);
 
@@ -1661,6 +1680,7 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             "deploy.userId": userId || 'anonymous',
             "deploy.userEmail": userEmail || 'anonymous',
             ...frontendLimits.labels,
+            ...frontendDomainLabels,
         },
         HostConfig: {
             NetworkMode: "deploys_internal_network",
@@ -2852,8 +2872,9 @@ EXPOSE ${appPort}
         // Traefik por dominio, con TLS/Let's Encrypt, apuntando al mismo
         // service que ya expone el router de {subdomain}.stardest.com.
         const customDomains = readCustomDomains();
+        // Solo los verificados (los de Espacios piden un TXT; los de antes no tienen el campo y valen)
         const userCustomDomains = Object.entries(customDomains)
-            .filter(([, v]) => v.subdomain === subdomain)
+            .filter(([, v]) => v.subdomain === subdomain && v.verified !== false)
             .map(([domain]) => domain);
 
         const customDomainLabels = {};
@@ -2916,6 +2937,8 @@ EXPOSE ${appPort}
             }
         });
 
+        // Espacio con bases propias: la app entra también a su red privada para alcanzarlas
+        if (spacePlan) await attachToSpaceNetwork(userId, container.id).catch(e => console.warn(`[Spaces] red privada: ${e.message}`));
         await container.start();
 
         // Correr migraciones si el repo tiene ORM
@@ -3692,9 +3715,12 @@ async function removeDeployContainers(subdomain, containers) {
             removed.push(n.slice(1));
         }
     }
-    // Si alguien crea después un deploy con el mismo subdominio, no hereda el secreto ni las variables
+    // Si alguien crea después un deploy con el mismo subdominio, no hereda el secreto, las variables ni los dominios
     deleteWebhookSecret(subdomain);
     deleteDeployEnv(subdomain);
+    const domains = readCustomDomains();
+    const own = Object.keys(domains).filter(d => domains[d].subdomain === subdomain);
+    if (own.length) { own.forEach(d => delete domains[d]); writeCustomDomains(domains); }
     return removed;
 }
 
@@ -3811,6 +3837,9 @@ app.post('/custom-domain', requireAuth, async (req, res) => {
     const userId = req.user.id;
     const { subdomain, domain } = req.body;
     if (!subdomain || !domain) return res.status(400).json({ ok: false, error: 'Faltan campos' });
+    if (getSpace(userId)) {
+        return res.status(409).json({ ok: false, error: 'Tienes un espacio: agrega tus dominios desde Mi espacio → Dominios (con verificación por DNS)' });
+    }
 
     if (!domainRegex.test(domain)) {
         return res.status(400).json({ ok: false, error: 'Dominio inválido' });
@@ -5113,8 +5142,8 @@ const SPACE_USERS_FILE = path.join(SPACES_DIR, 'users.json');
 const SPACES_AUDIT_FILE = path.join(SPACES_DIR, 'audit.log');
 const SPACE_FILES_DIR = path.join(SPACES_DIR, 'files');
 const SPACE_TMP_DIR = path.join(SPACES_DIR, 'tmp');   // dentro del mismo volumen que files/: el rename es atómico
-const SPACE_DEFAULTS = { ramMb: 1024, diskMb: 5120, maxDeploys: 10 };
-const SPACE_RANGES = { ramMb: [128, 8192], diskMb: [256, 102400], maxDeploys: [1, 50] };
+const SPACE_DEFAULTS = { ramMb: 1024, diskMb: 5120, maxDeploys: 10, maxDomains: 3, maxDbs: 2 };
+const SPACE_RANGES = { ramMb: [128, 8192], diskMb: [256, 102400], maxDeploys: [1, 50], maxDomains: [0, 20], maxDbs: [0, 10] };
 const SPACE_DEPLOY_MB = 256;        // memoria por deploy si el usuario no pide otra
 const SPACE_MIN_DEPLOY_MB = 64;
 const GITHUB_LOGIN_RE = /^[A-Za-z0-9-]{1,39}$/;
@@ -5172,7 +5201,7 @@ function registerUserLogin(user) {
 function listSpaces() { return readJsonFile(SPACES_FILE); }
 function getSpace(userId) {
     const s = userId == null ? null : listSpaces()[String(userId)];
-    return s && s.enabled ? s : null;
+    return s && s.enabled ? { ...SPACE_DEFAULTS, ...s } : null;
 }
 function createSpace(data) {
     const spaces = listSpaces();
@@ -5203,7 +5232,7 @@ function spaceFilesRoot(userId) {
 // Límites del admin: enteros dentro de rango. Devuelve { values } o { error }.
 function parseSpaceLimits(body, base = SPACE_DEFAULTS) {
     const out = {};
-    const labels = { ramMb: 'La RAM', diskMb: 'El disco', maxDeploys: 'El máximo de deploys' };
+    const labels = { ramMb: 'La RAM', diskMb: 'El disco', maxDeploys: 'El máximo de deploys', maxDomains: 'El máximo de dominios', maxDbs: 'El máximo de bases de datos' };
     for (const key of Object.keys(SPACE_RANGES)) {
         const raw = body?.[key];
         const v = raw === undefined || raw === null || raw === '' ? base[key] : Number(raw);
@@ -5266,7 +5295,13 @@ async function spaceDeployPlan(userId, subdomain, requestedMb) {
     if (others.length >= space.maxDeploys) {
         throw httpError(409, `Alcanzaste el máximo de ${space.maxDeploys} deploys de tu espacio.`);
     }
-    const usedMb = others.reduce((s, d) => s + d.memoryMb, 0);
+    const containers = await docker.listContainers({ all: true });
+    const usedMb = spaceReservedMb(userId, containers, subdomain);
+    // Control blando de disco: pasarse no detiene nada, pero bloquea deploys nuevos
+    const diskUsed = (await spaceDiskUsed(userId, deploys)) + (await spaceDbsDiskUsed(userId, containers));
+    if (diskUsed > space.diskMb * 1024 * 1024) {
+        throw httpError(409, `Tu espacio superó su disco: usas ${Math.ceil(diskUsed / 1024 / 1024)} MB de ${space.diskMb} MB. Libera espacio para desplegar.`);
+    }
     const wanted = Number(requestedMb ?? (current?.limited ? current.memoryMb : SPACE_DEPLOY_MB)) || SPACE_DEPLOY_MB;
     const memoryMb = Math.min(Math.max(Math.round(wanted), SPACE_MIN_DEPLOY_MB), space.ramMb);
     if (usedMb + memoryMb > space.ramMb) {
@@ -5316,14 +5351,29 @@ async function spaceDiskUsed(userId, deploys, { fresh = false } = {}) {
     return total;
 }
 
+// Reserva de RAM: sus deploys + sus bases de datos (cada contenedor con su deploy.memoryMb)
+function spaceReservedMb(userId, containers, exceptSubdomain = null) {
+    const apps = userDeploys(userId, containers).filter(d => d.subdomain !== exceptSubdomain).reduce((s, d) => s + d.memoryMb, 0);
+    const dbs = userDbContainers(userId, containers).reduce((s, c) => s + (Number(c.Labels['deploy.memoryMb']) || 0), 0);
+    return apps + dbs;
+}
+
 async function spaceUsage(userId, containers) {
-    const deploys = userDeploys(userId, containers || await docker.listContainers({ all: true }));
-    const [ramUsedBytes, diskBytes] = await Promise.all([spaceRamUsed(userId, deploys), spaceDiskUsed(userId, deploys)]);
+    containers = containers || await docker.listContainers({ all: true });
+    const deploys = userDeploys(userId, containers);
+    const dbContainers = userDbContainers(userId, containers);
+    // Para la RAM en uso, las bases se miden igual que los contenedores de las apps
+    const ramTargets = [...deploys, { containers: dbContainers }];
+    const [ramUsedBytes, diskBytes, dbBytes] = await Promise.all([
+        spaceRamUsed(userId, ramTargets), spaceDiskUsed(userId, deploys), spaceDbsDiskUsed(userId, containers),
+    ]);
     return {
         deploys: deploys.length,
-        ramReservedMb: deploys.reduce((s, d) => s + d.memoryMb, 0),
+        ramReservedMb: spaceReservedMb(userId, containers),
         ramUsedBytes,
-        diskBytes,
+        diskBytes: diskBytes + dbBytes,
+        databases: Object.keys(userSpaceDbs(userId)).length,
+        domains: Object.values(readCustomDomains()).filter(d => d.userId === String(userId)).length,
         list: deploys,
     };
 }
@@ -5336,15 +5386,20 @@ async function setUserContainersRunning(userId, running) {
     const containers = await docker.listContainers({ all: true });
     const subs = userDeploys(userId, containers).map(d => d.subdomain);
     let changed = 0;
-    for (const sub of subs) {
-        for (const c of containers.filter(x => x.Names.some(n => deployContainerNames(sub).includes(n)))) {
-            const ct = docker.getContainer(c.Id);
-            try {
-                await ct.update({ RestartPolicy: { Name: running ? 'always' : 'no' } });
-                if (!running && c.State === 'running') { await ct.stop({ t: 10 }); changed++; }
-            } catch (e) {
-                console.warn(`[Spaces] ${c.Names[0]}: ${e.message}`);
-            }
+    // Sus apps (con la base auto-provisionada de cada una) y sus bases propias
+    const targets = [
+        ...subs.flatMap(sub => containers.filter(x => x.Names.some(n => deployContainerNames(sub).includes(n)))),
+        ...userDbContainers(userId, containers),
+    ];
+    for (const c of targets) {
+        const ct = docker.getContainer(c.Id);
+        const policy = c.Labels['deploy.role'] === 'database' ? 'unless-stopped' : 'always';
+        try {
+            await ct.update({ RestartPolicy: { Name: running ? policy : 'no' } });
+            // Las bases se detienen con más margen: que cierren limpio
+            if (!running && c.State === 'running') { await ct.stop({ t: c.Labels['deploy.role'] === 'database' ? 30 : 10 }); changed++; }
+        } catch (e) {
+            console.warn(`[Spaces] ${c.Names[0]}: ${e.message}`);
         }
     }
     return changed;
@@ -5409,6 +5464,7 @@ app.use('/admin/spaces', spacesLimiter);
 const publicSpace = (s) => ({
     userId: s.userId, provider: s.provider, login: s.login, email: s.email,
     enabled: s.enabled, suspended: s.suspended, ramMb: s.ramMb, diskMb: s.diskMb, maxDeploys: s.maxDeploys,
+    maxDomains: s.maxDomains ?? SPACE_DEFAULTS.maxDomains, maxDbs: s.maxDbs ?? SPACE_DEFAULTS.maxDbs,
     note: s.note || '', createdAt: s.createdAt, createdBy: s.createdBy, suspendedAt: s.suspendedAt || null,
 });
 
@@ -5423,7 +5479,7 @@ app.get('/admin/spaces', ...adminOnly, async (req, res) => {
             return {
                 ...publicSpace(s),
                 name: u.name || null, avatar: u.avatar || null, lastLogin: u.lastLogin || null,
-                usage: { deploys: usage.deploys, ramReservedMb: usage.ramReservedMb, ramUsedBytes: usage.ramUsedBytes, diskBytes: usage.diskBytes },
+                usage: { deploys: usage.deploys, ramReservedMb: usage.ramReservedMb, ramUsedBytes: usage.ramUsedBytes, diskBytes: usage.diskBytes, databases: usage.databases, domains: usage.domains },
             };
         }));
         rows.sort((a, b) => String(a.login || a.userId).localeCompare(String(b.login || b.userId)));
@@ -5463,11 +5519,12 @@ app.post('/admin/spaces', ...adminOnly, async (req, res) => {
             enabled: true,
             suspended: false,
             ramMb: values.ramMb, diskMb: values.diskMb, maxDeploys: values.maxDeploys,
+            maxDomains: values.maxDomains, maxDbs: values.maxDbs,
             note: values.note || '',
             createdAt: new Date().toISOString(),
             createdBy: req.adminUser.username || String(req.adminUser.id),
         });
-        spaceAudit(req, 'create', space.userId, { login: space.login, ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys });
+        spaceAudit(req, 'create', space.userId, { login: space.login, ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys, maxDomains: space.maxDomains, maxDbs: space.maxDbs });
         res.status(201).json({ space: publicSpace(space) });
     } catch (e) {
         res.status(e.status || 500).json({ error: e.message });
@@ -5477,10 +5534,10 @@ app.post('/admin/spaces', ...adminOnly, async (req, res) => {
 app.put('/admin/spaces/:userId', ...adminOnly, (req, res) => {
     const current = listSpaces()[req.params.userId];
     if (!current) return res.status(404).json({ error: 'Ese usuario no tiene espacio' });
-    const { values, error } = parseSpaceLimits(req.body, current);
+    const { values, error } = parseSpaceLimits(req.body, { ...SPACE_DEFAULTS, ...current });
     if (error) return res.status(400).json({ error });
     const space = updateSpace(req.params.userId, values);
-    spaceAudit(req, 'update', space.userId, { ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys });
+    spaceAudit(req, 'update', space.userId, { ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys, maxDomains: space.maxDomains, maxDbs: space.maxDbs });
     res.json({ space: publicSpace(space) });
 });
 
@@ -5517,9 +5574,11 @@ app.delete('/admin/spaces/:userId', ...adminOnly, async (req, res) => {
     const purge = req.query.purge === 'true';
     try {
         let removed = [];
+        let extras = { databases: 0, domains: 0 };
         if (purge) {
             const containers = await docker.listContainers({ all: true });
             for (const d of userDeploys(space.userId, containers)) removed.push(...await removeDeployContainers(d.subdomain, containers));
+            extras = await purgeSpaceExtras(space.userId);
             const root = spaceFilesRoot(space.userId);
             spaceFiles.dropUploads(root);
             fs.rmSync(root, { recursive: true, force: true });
@@ -5528,8 +5587,8 @@ app.delete('/admin/spaces/:userId', ...adminOnly, async (req, res) => {
             await setUserContainersRunning(space.userId, true);   // ya no hay suspensión que mantener
         }
         deleteSpace(space.userId);
-        spaceAudit(req, purge ? 'delete_purge' : 'delete', space.userId, { removedContainers: removed.length });
-        res.json({ ok: true, purged: purge, removedContainers: removed.length });
+        spaceAudit(req, purge ? 'delete_purge' : 'delete', space.userId, { removedContainers: removed.length, removedDatabases: extras.databases, removedDomains: extras.domains });
+        res.json({ ok: true, purged: purge, removedContainers: removed.length, removedDatabases: extras.databases, removedDomains: extras.domains });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -5553,8 +5612,14 @@ app.get('/space', requireAuth, async (req, res) => {
         })));
         res.set('Cache-Control', 'no-store');
         res.json({
-            space: { ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys, suspended: !!space.suspended, createdAt: space.createdAt },
-            usage: { deploys: usage.deploys, ramReservedMb: usage.ramReservedMb, ramUsedBytes: usage.ramUsedBytes, diskBytes: usage.diskBytes },
+            space: {
+                ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys, maxDomains: space.maxDomains, maxDbs: space.maxDbs,
+                suspended: !!space.suspended, createdAt: space.createdAt,
+            },
+            usage: {
+                deploys: usage.deploys, ramReservedMb: usage.ramReservedMb, ramUsedBytes: usage.ramUsedBytes, diskBytes: usage.diskBytes,
+                databases: usage.databases, domains: usage.domains,
+            },
             deploys,
             defaults: { memoryMb: SPACE_DEPLOY_MB, minMemoryMb: SPACE_MIN_DEPLOY_MB },
         });
@@ -5597,8 +5662,9 @@ function requireSpaceFiles(req, res, next) {
 }
 
 async function reserveSpaceDisk(req, bytes, { fresh = false } = {}) {
-    const deploys = userDeploys(req.space.userId, await docker.listContainers({ all: true }));
-    const used = await spaceDiskUsed(req.space.userId, deploys, { fresh });
+    const containers = await docker.listContainers({ all: true });
+    const deploys = userDeploys(req.space.userId, containers);
+    const used = (await spaceDiskUsed(req.space.userId, deploys, { fresh })) + (await spaceDbsDiskUsed(req.space.userId, containers));
     const limit = req.space.diskMb * 1024 * 1024;
     if (used + bytes > limit) {
         throw httpError(413, `Sin espacio: usas ${Math.ceil(used / 1024 / 1024)} MB de ${req.space.diskMb} MB`);
@@ -5616,8 +5682,9 @@ const spaceFiles = createFilesRouter({
     maxUploads: () => 5,
     reserve: reserveSpaceDisk,
     usage: async (req) => {
-        const deploys = userDeploys(req.space.userId, await docker.listContainers({ all: true }));
-        const used = await spaceDiskUsed(req.space.userId, deploys);
+        const containers = await docker.listContainers({ all: true });
+        const deploys = userDeploys(req.space.userId, containers);
+        const used = (await spaceDiskUsed(req.space.userId, deploys)) + (await spaceDbsDiskUsed(req.space.userId, containers));
         return { quota: { used, limit: req.space.diskMb * 1024 * 1024 }, filesBytes: await dirBytes(req.spaceRoot) };
     },
     linkSub: (req) => req.space.userId,
@@ -5637,6 +5704,635 @@ async function containerOomKilled(id) {
     try { v = !!(await docker.getContainer(id).inspect()).State?.OOMKilled; } catch { v = false; }
     oomCache.set(id, { at: Date.now(), v });
     return v;
+}
+
+// ==========================================
+// --- ESPACIOS (2): CONTROL DE APPS, DOMINIOS PROPIOS Y BASES DE DATOS ---
+// ==========================================
+const { PassThrough } = require('stream');
+const zlib = require('zlib');
+const dnsPromises = require('dns').promises;
+
+const SPACE_DBS_FILE = path.join(SPACES_DIR, 'databases.json');
+const SPACE_DB_ENGINES = {
+    postgres: { image: 'postgres:16-alpine', port: 5432, minMb: 256, scheme: 'postgresql', label: 'PostgreSQL 16' },
+    mariadb:  { image: 'mariadb:11',         port: 3306, minMb: 384, scheme: 'mysql',      label: 'MariaDB 11 (MySQL)' },
+};
+const SPACE_DB_NAME_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const SPACE_LOG_MAX_BYTES = 1024 * 1024;
+const SPACE_BACKUP_TIMEOUT_MS = Number(process.env.SPACE_BACKUP_TIMEOUT_MS) || 90 * 1000;   // Cloudflare corta a los 100 s sin respuesta
+
+const spaceNetName = (userId) => `space-net-${userId}`;
+const spaceDbContainerName = (userId, name) => `spacedb-${userId}-${name}`;
+const spaceDbVolumeName = (userId, name) => `spacedb-${userId}-${name}-data`;
+
+// ── Guard de propiedad: TODA acción sobre un contenedor pasa por aquí ──
+// Solo contenedores de StarDest (con deploy.userId). Ni el admin opera por aquí sobre Traefik,
+// cloudflared o el panel: para eso está la Console. 404 (no 403) para no revelar que existe.
+async function assertCanManage(req, containerId, { kind = 'any' } = {}) {
+    if (typeof containerId !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(containerId)) throw httpError(404, 'No encontrado');
+    const c = docker.getContainer(containerId);
+    let info;
+    try { info = await c.inspect(); } catch { throw httpError(404, 'No encontrado'); }
+    const labels = info.Config?.Labels || {};
+    const name = String(info.Name || '').replace(/^\//, '');
+    if (!labels['deploy.userId']) throw httpError(404, 'No encontrado');
+    if (['infra', 'panel', 'system'].includes(labels['deploy.role'])) throw httpError(403, 'No permitido');
+    if (!isAdminUser(req.user) && labels['deploy.userId'] !== String(req.user.id)) throw httpError(404, 'No encontrado');
+    const isDb = labels['deploy.role'] === 'database';
+    if (kind === 'app' && (isDb || !/^container-/.test(name))) throw httpError(404, 'No encontrado');
+    if (kind === 'database' && !isDb) throw httpError(404, 'No encontrado');
+    return { c, info, labels, name, subdomain: labels['deploy.subdomain'] || name.replace(/^container-/, '').replace(/-(backend|frontend)$/, '') };
+}
+
+// Middleware: el usuario tiene espacio (activo). req.space queda disponible.
+function requireSpace(req, res, next) {
+    const space = getSpace(req.user.id);
+    if (!space) return res.status(404).json({ error: 'No tienes un espacio' });
+    req.space = { ...SPACE_DEFAULTS, ...space };
+    next();
+}
+const spaceHandler = (fn) => async (req, res) => {
+    try { await fn(req, res); } catch (e) {
+        if (!res.headersSent) res.status(e.status || 500).json({ error: e.status ? e.message : 'Error interno' });
+        if (!e.status) console.warn('[Spaces]', e.message);
+    }
+};
+const notSuspended = (req) => { if (req.space.suspended) throw httpError(403, 'Tu espacio está suspendido. Contacta al administrador.'); };
+
+// Acciones: 30 por minuto por usuario (evita bucles de reinicio)
+const spaceActionLimiter = rateLimit({
+    windowMs: 60 * 1000, max: 30,
+    keyGenerator: (req) => `u:${req.user?.id}`,
+    skip: (req) => req.method === 'GET',
+    standardHeaders: true, legacyHeaders: false,
+    message: { error: 'Demasiadas acciones seguidas, espera un minuto' },
+});
+const spaceApi = [requireAuth, requireSpace, spaceActionLimiter];
+
+// ── Logs: texto plano, sin secretos ──
+// Valores de variables que no deben salir en los logs (las del usuario y las credenciales de BD)
+function secretValuesFor(info) {
+    const values = new Set();
+    for (const e of info.Config?.Env || []) {
+        const i = e.indexOf('='); if (i < 0) continue;
+        const key = e.slice(0, i), value = e.slice(i + 1);
+        if (value.length >= 6 && !/^(PATH|HOME|HOSTNAME|NODE_VERSION|YARN_VERSION|LANG|TERM|PORT|NODE_ENV)$/.test(key)) values.add(value);
+    }
+    const sub = info.Config?.Labels?.['deploy.subdomain'];
+    if (sub) for (const v of getDeployEnv(sub)) if (v.value.length >= 6) values.add(v.value);
+    return [...values].sort((a, b) => b.length - a.length);
+}
+function cleanLogText(text, secrets) {
+    let out = String(text)
+        .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '')            // códigos de color ANSI
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+    for (const s of secrets) out = out.split(s).join('••••');
+    return out;
+}
+
+// ── Red privada del usuario (sus apps ↔ sus bases) ──
+async function spaceNetworkExists(userId) {
+    const nets = await docker.listNetworks({ filters: { name: [spaceNetName(userId)] } });
+    return nets.some(n => n.Name === spaceNetName(userId));
+}
+async function ensureSpaceNetwork(userId) {
+    if (await spaceNetworkExists(userId)) return;
+    await docker.createNetwork({
+        Name: spaceNetName(userId), Driver: 'bridge', Internal: false, CheckDuplicate: true,
+        Labels: { 'deploy.userId': String(userId), 'deploy.role': 'space-network' },
+    });
+}
+// Conecta un contenedor de app a la red privada (si el usuario ya tiene una). Idempotente.
+async function attachToSpaceNetwork(userId, containerId) {
+    if (!(await spaceNetworkExists(userId))) return false;
+    try {
+        await docker.getNetwork(spaceNetName(userId)).connect({ Container: containerId });
+    } catch (e) {
+        if (!/already exists|already attached|endpoint with name/i.test(e.message)) throw e;
+    }
+    return true;
+}
+
+// ── Exec dentro de un contenedor (medir tamaño, respaldos) ──
+async function execIn(containerId, cmd, { env = [], timeoutMs = 15000, stdout } = {}) {
+    const exec = await docker.getContainer(containerId).exec({ Cmd: cmd, Env: env, AttachStdout: true, AttachStderr: true });
+    const stream = await exec.start({ hijack: true, stdin: false });
+    const out = stdout || new PassThrough();
+    const err = new PassThrough();
+    const chunks = [], errChunks = [];
+    if (!stdout) out.on('data', d => chunks.push(d));
+    err.on('data', d => { if (errChunks.length < 50) errChunks.push(d); });
+    docker.modem.demuxStream(stream, out, err);
+    await new Promise((resolve, reject) => {
+        const t = setTimeout(() => { stream.destroy(); reject(httpError(504, 'TIMEOUT')); }, timeoutMs);
+        stream.on('end', () => { clearTimeout(t); resolve(); });
+        stream.on('close', () => { clearTimeout(t); resolve(); });
+        stream.on('error', (e) => { clearTimeout(t); reject(e); });
+    });
+    const { ExitCode } = await exec.inspect();
+    return { code: ExitCode, stdout: Buffer.concat(chunks).toString('utf8'), stderr: Buffer.concat(errChunks).toString('utf8') };
+}
+
+// ── Almacén de bases de datos (contraseña cifrada con la misma clave AES-256-GCM que las variables) ──
+function readSpaceDbs() { return readJsonFile(SPACE_DBS_FILE); }
+function writeSpaceDbs(data) { writeJsonFile(SPACE_DBS_FILE, data); }
+function userSpaceDbs(userId) { return readSpaceDbs()[String(userId)] || {}; }
+function dbPassword(meta) { return envDecrypt(meta.passwordEnc); }
+
+// Contenedores de base del usuario (etiqueta deploy.role=database)
+function userDbContainers(userId, containers) {
+    return containers.filter(c => c.Labels['deploy.role'] === 'database' && c.Labels['deploy.userId'] === String(userId));
+}
+
+// Tamaño de una base, medido desde dentro (el panel no puede leer sus archivos). Cacheado 60 s.
+const dbSizeCache = new Map();   // contenedor → { at, bytes }
+async function spaceDbSize(userId, name, meta, state) {
+    const cname = spaceDbContainerName(userId, name);
+    const hit = dbSizeCache.get(cname);
+    if (hit && (Date.now() - hit.at < 60000 || state !== 'running')) return hit.bytes;
+    if (state !== 'running') return hit?.bytes || 0;
+    try {
+        const pass = dbPassword(meta);
+        const r = meta.engine === 'postgres'
+            ? await execIn(cname, ['psql', '-U', 'app', '-d', meta.dbName, '-tAc', 'SELECT pg_database_size(current_database())'], { env: [`PGPASSWORD=${pass}`] })
+            : await execIn(cname, ['mariadb', '-uapp', '-N', '-e', 'SELECT COALESCE(SUM(data_length+index_length),0) FROM information_schema.tables WHERE table_schema=DATABASE()', meta.dbName], { env: [`MYSQL_PWD=${pass}`] });
+        const bytes = Number(String(r.stdout).trim()) || 0;
+        dbSizeCache.set(cname, { at: Date.now(), bytes });
+        return bytes;
+    } catch {
+        return hit?.bytes || 0;
+    }
+}
+async function spaceDbsDiskUsed(userId, containers) {
+    const dbs = userSpaceDbs(userId);
+    let total = 0;
+    for (const [name, meta] of Object.entries(dbs)) {
+        const c = containers.find(x => x.Names[0] === `/${spaceDbContainerName(userId, name)}`);
+        total += await spaceDbSize(userId, name, meta, c?.State);
+    }
+    return total;
+}
+
+// ── Dominios ──
+const SPACE_DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/;
+const domainTarget = (subdomain) => (process.env.CUSTOM_DOMAIN_TARGET || '{sub}.stardest.com').replace('{sub}', subdomain);
+const isDomainVerified = (d) => d.verified !== false;   // los registros de antes (sin el campo) se tratan como verificados
+
+// ¿El contenedor ya tiene el router de este dominio? (activo = verificado y aplicado en el último deploy)
+function domainActive(domain, containers, subdomain) {
+    return containers.some(c => (c.Names.includes(`/container-${subdomain}`) || c.Names.includes(`/container-${subdomain}-frontend`))
+        && Object.values(c.Labels).some(v => v === `Host(\`${domain}\`)`));
+}
+
+function spaceDomainView(domain, d, containers) {
+    const verified = isDomainVerified(d);
+    return {
+        domain,
+        subdomain: d.subdomain,
+        status: !verified ? 'pending' : domainActive(domain, containers, d.subdomain) ? 'active' : 'verified',
+        createdAt: d.createdAt || d.addedAt || null,
+        dns: {
+            txt: { name: `_stardest-verify.${domain}`, value: `stardest-${d.token || ''}` },
+            target: { type: 'CNAME', name: domain, value: domainTarget(d.subdomain) },
+        },
+    };
+}
+
+// ── Redeploy con los datos guardados (repo, rama, carpeta y memoria del contenedor actual) ──
+const spaceRedeploying = new Set();
+async function spaceRedeploy(req, subdomain, reason = 'space') {
+    const containers = await docker.listContainers({ all: true });
+    const app = userDeploys(req.space.userId, containers).find(d => d.subdomain === subdomain);
+    if (!app) throw httpError(404, 'No encontrado');
+    const L = app.containers[0].Labels;
+    if (!L['deploy.repo'] || L['deploy.repo'] === 'zip-upload') throw httpError(400, 'Este deploy no tiene un repositorio para volver a construir');
+    if (spaceRedeploying.has(subdomain)) throw httpError(409, 'Ese deploy ya se está construyendo');
+    const rate = isAdminUser(req.user) ? { allowed: true } : canDeploy(String(req.space.userId));
+    if (!rate.allowed) throw httpError(429, rate.reason);
+    if (deploysPaused && !isAdminUser(req.user)) throw httpError(503, 'StarDest está en mantenimiento. Intenta de nuevo en unos minutos.');
+
+    const userId = String(req.space.userId), userEmail = L['deploy.userEmail'] || 'anonymous';
+    const job = { repoUrl: L['deploy.repo'], branch: L['deploy.branch'] || 'main', rootDir: L['deploy.rootDir'] || null };
+    spaceRedeploying.add(subdomain);
+    startDeployTracking(userId);
+    recordDeployEvent('start', { subdomain, userId, userEmail, repoUrl: job.repoUrl, branch: job.branch, source: reason });
+    // En segundo plano: un build tarda más que el límite de Cloudflare. El progreso sale por /deploy-logs.
+    deployApp(job.repoUrl, subdomain, job.branch, userId, userEmail, job.rootDir, {})
+        .then((url) => {
+            recordDeployEvent('success', { subdomain, userId, userEmail, repoUrl: job.repoUrl, source: reason });
+            emitDeployLog(subdomain, { type: 'done', url, ts: Date.now() });
+        })
+        .catch((e) => {
+            recordDeployEvent('error', { subdomain, userId, userEmail, repoUrl: job.repoUrl, error: e.message, source: reason });
+            emitDeployLog(subdomain, { type: 'fail', message: e.message, ts: Date.now() });
+        })
+        .finally(() => { spaceRedeploying.delete(subdomain); endDeployTracking(userId); });
+}
+
+// ══════════════ Parte A: control de sus apps ══════════════
+app.get('/space/apps', ...spaceApi, spaceHandler(async (req, res) => {
+    const containers = await docker.listContainers({ all: true });
+    const domains = readCustomDomains();
+    const apps = await Promise.all(userDeploys(req.space.userId, containers).map(async (d) => ({
+        subdomain: d.subdomain,
+        memoryMb: d.memoryMb,
+        limited: d.limited,
+        repo: d.containers[0].Labels['deploy.repo'] || null,
+        branch: d.containers[0].Labels['deploy.branch'] || null,
+        building: spaceRedeploying.has(d.subdomain),
+        envCount: getDeployEnv(d.subdomain).length,
+        domains: Object.entries(domains).filter(([, v]) => v.subdomain === d.subdomain).map(([domain]) => domain),
+        containers: await Promise.all(d.containers.map(async (c) => ({
+            id: c.Id,
+            name: c.Names[0].slice(1),
+            role: c.Labels['deploy.role'] || 'app',
+            state: c.State,
+            status: c.Status,
+            oomKilled: c.State !== 'running' && await containerOomKilled(c.Id),
+        }))),
+    })));
+    res.set('Cache-Control', 'no-store');
+    res.json({ apps, suspended: !!req.space.suspended });
+}));
+
+// Iniciar / detener / reiniciar (también sirve para sus bases: mismo guard)
+// (Express 5 no acepta regex en los parámetros: una ruta por acción)
+const spaceAppAction = (action) => spaceHandler(async (req, res) => {
+    const { c, info, name } = await assertCanManage(req, req.params.id);
+    if (action !== 'stop') notSuspended(req);   // detener nunca hace daño
+    // Iniciar no recalcula RAM: un contenedor detenido ya cuenta en su reserva
+    if (action === 'start' && info.State?.Running) return res.json({ ok: true, state: 'running' });
+    if (action === 'stop' && !info.State?.Running) return res.json({ ok: true, state: 'exited' });
+    await (action === 'stop' ? c.stop({ t: 10 }) : c[action]());
+    oomCache.delete(info.Id);
+    console.log(`[Spaces] ${req.user.id}: ${action} ${name}`);
+    res.json({ ok: true });
+});
+for (const action of ['start', 'stop', 'restart']) app.post(`/space/apps/:id/${action}`, ...spaceApi, spaceAppAction(action));
+
+app.get('/space/apps/:id/logs', ...spaceApi, spaceHandler(async (req, res) => {
+    const { c, info } = await assertCanManage(req, req.params.id);
+    const tail = Math.min(Math.max(parseInt(req.query.tail, 10) || 200, 1), 1000);
+    const buf = await c.logs({ stdout: true, stderr: true, tail, timestamps: true });
+    let text = cleanLogText(demuxDockerLogs(buf), secretValuesFor(info));
+    let truncated = false;
+    if (Buffer.byteLength(text) > SPACE_LOG_MAX_BYTES) {       // se quedan las líneas más recientes
+        text = Buffer.from(text).subarray(-SPACE_LOG_MAX_BYTES).toString('utf8').replace(/^[^\n]*\n/, '');
+        truncated = true;
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json({ logs: text, truncated });
+}));
+
+// Logs en vivo (SSE) con latido cada 20 s
+app.get('/space/apps/:id/logs/stream', requireAuth, requireSpace, spaceHandler(async (req, res) => {
+    const { c, info } = await assertCanManage(req, req.params.id);
+    const secrets = secretValuesFor(info);
+    const stream = await c.logs({ follow: true, stdout: true, stderr: true, tail: 100, timestamps: true });
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    let pending = '';
+    const sink = new PassThrough();
+    sink.on('data', (d) => {
+        const lines = (pending + d.toString('utf8')).split('\n');
+        pending = lines.pop();
+        for (const line of lines) res.write(`data: ${JSON.stringify(cleanLogText(line, secrets).slice(0, 8192))}\n\n`);
+    });
+    if (info.Config?.Tty) stream.pipe(sink);
+    else docker.modem.demuxStream(stream, sink, sink);
+    const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* conexión cerrada */ } }, 20000);
+    const stop = () => { clearInterval(ping); try { stream.destroy(); } catch { /* ya cerrado */ } };
+    stream.on('end', () => { res.write('event: end\ndata: {}\n\n'); stop(); res.end(); });
+    stream.on('error', stop);
+    req.on('close', stop);
+}));
+
+// Variables (el mismo almacén cifrado del formulario y del Dashboard)
+app.get('/space/apps/:id/env', ...spaceApi, spaceHandler(async (req, res) => {
+    const { subdomain } = await assertCanManage(req, req.params.id, { kind: 'app' });
+    res.set('Cache-Control', 'no-store');
+    res.json({ vars: getDeployEnv(subdomain) });
+}));
+app.put('/space/apps/:id/env', ...spaceApi, spaceHandler(async (req, res) => {
+    const { subdomain } = await assertCanManage(req, req.params.id, { kind: 'app' });
+    let vars;
+    if (typeof req.body?.raw === 'string') vars = parseEnv(req.body.raw).vars.map(({ key, value }) => ({ key, value }));
+    else if (Array.isArray(req.body?.vars)) vars = envFromBody(req.body.vars);
+    else throw httpError(400, 'Falta "vars" o "raw"');
+    const problems = validateEnv(vars);
+    if (problems.length) throw httpError(400, problems[0]);
+    setDeployEnv(subdomain, String(req.space.userId), vars);
+    res.json({ saved: new Set(vars.map(v => v.key)).size });
+}));
+
+app.post('/space/apps/:id/redeploy', ...spaceApi, spaceHandler(async (req, res) => {
+    notSuspended(req);
+    const { subdomain } = await assertCanManage(req, req.params.id, { kind: 'app' });
+    await spaceRedeploy(req, subdomain);
+    res.status(202).json({ ok: true, subdomain, logs: `/api/deploy-logs/${subdomain}` });
+}));
+
+app.delete('/space/apps/:id', ...spaceApi, spaceHandler(async (req, res) => {
+    const { subdomain } = await assertCanManage(req, req.params.id, { kind: 'app' });
+    const removed = await removeDeployContainers(subdomain);   // también borra sus dominios, variables y secreto
+    console.log(`[Spaces] ${req.user.id}: deploy ${subdomain} borrado`);
+    res.json({ ok: true, removed });
+}));
+
+// ══════════════ Parte B: dominios propios ══════════════
+app.get('/space/domains', ...spaceApi, spaceHandler(async (req, res) => {
+    const containers = await docker.listContainers({ all: true });
+    const mine = Object.entries(readCustomDomains()).filter(([, v]) => v.userId === String(req.space.userId));
+    res.set('Cache-Control', 'no-store');
+    res.json({ domains: mine.map(([domain, d]) => spaceDomainView(domain, d, containers)), max: req.space.maxDomains });
+}));
+
+app.post('/space/domains', ...spaceApi, spaceHandler(async (req, res) => {
+    const domain = String(req.body?.domain || '').trim().toLowerCase().replace(/\.$/, '');
+    if (!SPACE_DOMAIN_RE.test(domain)) throw httpError(400, 'Dominio inválido: usa algo como app.midominio.com');
+    if (domain === 'stardest.com' || domain.endsWith('.stardest.com')) throw httpError(400, 'Los dominios de stardest.com no se pueden agregar');
+    if (domain === 'localhost' || domain.endsWith('.localhost')) throw httpError(400, 'Dominio inválido');
+    const { subdomain } = await assertCanManage(req, String(req.body?.appId || ''), { kind: 'app' });
+    const domains = readCustomDomains();
+    if (domains[domain]) throw httpError(409, 'Ese dominio ya está registrado en StarDest');
+    const count = Object.values(domains).filter(d => d.userId === String(req.space.userId)).length;
+    if (count >= req.space.maxDomains) throw httpError(409, `Tu espacio permite ${req.space.maxDomains} dominios`);
+    domains[domain] = {
+        subdomain, userId: String(req.space.userId), verified: false,
+        token: crypto.randomBytes(16).toString('hex'), createdAt: new Date().toISOString(),
+    };
+    writeCustomDomains(domains);
+    const containers = await docker.listContainers({ all: true });
+    res.status(201).json({ domain: spaceDomainView(domain, domains[domain], containers) });
+}));
+
+app.post('/space/domains/:domain/verify', ...spaceApi, spaceHandler(async (req, res) => {
+    const domain = String(req.params.domain).toLowerCase();
+    const domains = readCustomDomains();
+    const d = domains[domain];
+    if (!d || d.userId !== String(req.space.userId)) throw httpError(404, 'Dominio no encontrado');
+    if (!isDomainVerified(d)) {
+        let records = [];
+        try { records = (await dnsPromises.resolveTxt(`_stardest-verify.${domain}`)).map(parts => parts.join('')); }
+        catch { records = []; }
+        if (!records.includes(`stardest-${d.token}`)) {
+            return res.status(409).json({ error: `No se encontró el registro TXT en _stardest-verify.${domain}. Si lo acabas de crear, espera unos minutos.`, status: 'pending' });
+        }
+        d.verified = true;
+        d.verifiedAt = new Date().toISOString();
+        writeCustomDomains(domains);
+    }
+    // Los routers de Traefik salen de las etiquetas del contenedor: se aplican al volver a desplegar
+    let redeploying = false;
+    if (!req.space.suspended) {
+        try { await spaceRedeploy(req, d.subdomain, 'domain'); redeploying = true; }
+        catch (e) { if (e.status !== 409) return res.json({ verified: true, redeploying: false, warning: `Verificado. Para activarlo, redespliega ${d.subdomain}: ${e.message}` }); }
+    }
+    res.json({ verified: true, redeploying });
+}));
+
+app.delete('/space/domains/:domain', ...spaceApi, spaceHandler(async (req, res) => {
+    const domain = String(req.params.domain).toLowerCase();
+    const domains = readCustomDomains();
+    const d = domains[domain];
+    if (!d || d.userId !== String(req.space.userId)) throw httpError(404, 'Dominio no encontrado');
+    const wasActive = domainActive(domain, await docker.listContainers({ all: true }), d.subdomain);
+    delete domains[domain];
+    writeCustomDomains(domains);
+    // Quitar su router: el contenedor se vuelve a crear sin esa etiqueta
+    let redeploying = false;
+    if (wasActive && !req.space.suspended) {
+        try { await spaceRedeploy(req, d.subdomain, 'domain'); redeploying = true; } catch { redeploying = false; }
+    }
+    res.json({ ok: true, redeploying });
+}));
+
+// ══════════════ Parte C: bases de datos propias ══════════════
+async function spaceDbView(userId, name, meta, containers) {
+    const c = containers.find(x => x.Names[0] === `/${spaceDbContainerName(userId, name)}`);
+    return {
+        name,
+        engine: meta.engine,
+        engineLabel: SPACE_DB_ENGINES[meta.engine]?.label || meta.engine,
+        memoryMb: meta.memoryMb,
+        id: c?.Id || null,
+        state: c?.State || 'missing',
+        status: c?.Status || '',
+        sizeBytes: await spaceDbSize(userId, name, meta, c?.State),
+        host: spaceDbContainerName(userId, name),
+        port: SPACE_DB_ENGINES[meta.engine]?.port,
+        createdAt: meta.createdAt,
+    };
+}
+
+function getOwnDb(req) {
+    const name = String(req.params.name || '');
+    const meta = SPACE_DB_NAME_RE.test(name) ? userSpaceDbs(req.space.userId)[name] : null;
+    if (!meta) throw httpError(404, 'Base de datos no encontrada');
+    return { name, meta, cname: spaceDbContainerName(req.space.userId, name) };
+}
+
+app.get('/space/databases', ...spaceApi, spaceHandler(async (req, res) => {
+    const containers = await docker.listContainers({ all: true });
+    const dbs = userSpaceDbs(req.space.userId);
+    const usage = await spaceUsage(req.space.userId, containers);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+        databases: await Promise.all(Object.entries(dbs).map(([name, meta]) => spaceDbView(req.space.userId, name, meta, containers))),
+        max: req.space.maxDbs,
+        ramLeftMb: Math.max(0, req.space.ramMb - usage.ramReservedMb),
+        engines: Object.fromEntries(Object.entries(SPACE_DB_ENGINES).map(([k, v]) => [k, { label: v.label, minMb: v.minMb }])),
+    });
+}));
+
+app.post('/space/databases', ...spaceApi, spaceHandler(async (req, res) => {
+    notSuspended(req);
+    const userId = String(req.space.userId);
+    const name = String(req.body?.name || '');
+    const engine = String(req.body?.engine || '');
+    const spec = SPACE_DB_ENGINES[engine];
+    if (!SPACE_DB_NAME_RE.test(name)) throw httpError(400, 'Nombre inválido: minúsculas, números y guiones, empezando con letra (2 a 31 caracteres)');
+    if (!spec) throw httpError(400, 'Motor no permitido: postgres o mariadb');
+    const dbs = userSpaceDbs(userId);
+    if (dbs[name]) throw httpError(409, 'Ya tienes una base con ese nombre');
+    if (Object.keys(dbs).length >= req.space.maxDbs) throw httpError(409, `Tu espacio permite ${req.space.maxDbs} bases de datos`);
+    const memoryMb = req.body?.memoryMb === undefined || req.body?.memoryMb === '' ? spec.minMb : Number(req.body.memoryMb);
+    if (!Number.isInteger(memoryMb) || memoryMb < spec.minMb || memoryMb > req.space.ramMb) {
+        throw httpError(400, `La memoria de ${spec.label} debe ser un entero entre ${spec.minMb} y ${req.space.ramMb} MB`);
+    }
+    const containers = await docker.listContainers({ all: true });
+    const usage = await spaceUsage(userId, containers);
+    if (usage.ramReservedMb + memoryMb > req.space.ramMb) {
+        throw httpError(409, `RAM insuficiente: usas ${usage.ramReservedMb} MB de ${req.space.ramMb} MB. Libera un deploy o pide menos memoria.`);
+    }
+
+    // La imagen se descarga antes (ver instrucciones del servidor): bajarla aquí pasaría del límite de Cloudflare
+    try { await docker.getImage(spec.image).inspect(); }
+    catch {
+        docker.pull(spec.image, (err, stream) => { if (!err) docker.modem.followProgress(stream, () => {}); });
+        throw httpError(503, `El servidor está descargando ${spec.image}. Intenta de nuevo en un par de minutos.`);
+    }
+
+    const password = crypto.randomBytes(24).toString('base64url');   // 32 caracteres, seguros en una URL
+    const dbName = name.replace(/-/g, '_');
+    const cname = spaceDbContainerName(userId, name);
+    const volume = spaceDbVolumeName(userId, name);
+    const env = engine === 'postgres'
+        ? ['POSTGRES_USER=app', `POSTGRES_PASSWORD=${password}`, `POSTGRES_DB=${dbName}`, 'PGDATA=/var/lib/postgresql/data/pgdata']
+        : ['MARIADB_USER=app', `MARIADB_PASSWORD=${password}`, `MARIADB_DATABASE=${dbName}`, 'MARIADB_RANDOM_ROOT_PASSWORD=1'];
+    const healthcheck = engine === 'postgres'
+        ? ['CMD-SHELL', `pg_isready -U app -d ${dbName}`]
+        : ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized'];
+    const limits = spaceContainerLimits(memoryMb);
+
+    // Se guarda primero (cifrada): si el panel se cae a la mitad, la contraseña no se pierde
+    const all = readSpaceDbs();
+    all[userId] = { ...(all[userId] || {}), [name]: { engine, memoryMb, dbName, user: 'app', passwordEnc: envEncrypt(password), container: cname, volume, createdAt: new Date().toISOString() } };
+    writeSpaceDbs(all);
+    try {
+        await ensureSpaceNetwork(userId);
+        await docker.createVolume({ Name: volume, Labels: { 'deploy.userId': userId, 'deploy.role': 'database-data' } });
+        const c = await docker.createContainer({
+            Image: spec.image,
+            name: cname,
+            Env: env,
+            Healthcheck: { Test: healthcheck, Interval: 10e9, Timeout: 5e9, Retries: 5, StartPeriod: 30e9 },
+            Labels: {
+                'deploy.userId': userId, 'deploy.role': 'database', 'deploy.dbName': name, 'deploy.dbEngine': engine,
+                ...limits.labels,
+            },
+            HostConfig: {
+                // Solo su red privada: ni deploys_internal_network ni puertos publicados en el host
+                NetworkMode: spaceNetName(userId),
+                RestartPolicy: { Name: 'unless-stopped' },
+                Mounts: [{ Type: 'volume', Source: volume, Target: engine === 'postgres' ? '/var/lib/postgresql/data' : '/var/lib/mysql' }],
+                ...limits.host,
+            },
+            NetworkingConfig: { EndpointsConfig: { [spaceNetName(userId)]: { Aliases: [`db-${name}`] } } },
+        });
+        await c.start();
+    } catch (e) {
+        // Nada a medias: sin contenedor no queda ni el volumen ni el registro
+        const rollback = readSpaceDbs();
+        if (rollback[userId]) { delete rollback[userId][name]; writeSpaceDbs(rollback); }
+        try { await docker.getContainer(cname).remove({ force: true }); } catch { /* no llegó a crearse */ }
+        try { await docker.getVolume(volume).remove(); } catch { /* no llegó a crearse */ }
+        console.warn(`[Spaces] No se pudo crear la base ${cname}: ${e.message}`);
+        throw httpError(500, 'No se pudo crear la base de datos. Intenta de nuevo o avísale al administrador.');
+    }
+    console.log(`[Spaces] ${userId}: base ${engine} "${name}" creada (${memoryMb} MB)`);
+    const fresh = await docker.listContainers({ all: true });
+    res.status(201).json({ database: await spaceDbView(userId, name, all[userId][name], fresh) });
+}));
+
+app.get('/space/databases/:name/credentials', ...spaceApi, spaceHandler(async (req, res) => {
+    const { name, meta, cname } = getOwnDb(req);
+    const spec = SPACE_DB_ENGINES[meta.engine];
+    const password = dbPassword(meta);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+        host: cname, alias: `db-${name}`, port: spec.port, user: meta.user, password, database: meta.dbName,
+        url: `${spec.scheme}://${meta.user}:${encodeURIComponent(password)}@${cname}:${spec.port}/${meta.dbName}`,
+    });
+}));
+
+const spaceDbAction = (action) => spaceHandler(async (req, res) => {
+    const { cname } = getOwnDb(req);
+    const { c, info } = await assertCanManage(req, cname, { kind: 'database' });
+    if (action !== 'stop') notSuspended(req);
+    if (action === 'start' && info.State?.Running) return res.json({ ok: true });
+    if (action === 'stop' && !info.State?.Running) return res.json({ ok: true });
+    await (action === 'stop' ? c.stop({ t: 30 }) : c[action]());   // 30 s: que cierre limpio
+    res.json({ ok: true });
+});
+for (const action of ['start', 'stop', 'restart']) app.post(`/space/databases/:name/${action}`, ...spaceApi, spaceDbAction(action));
+
+// Respaldo: el volcado va primero a un archivo temporal (máx. 90 s) y luego se descarga como .sql.gz
+app.get('/space/databases/:name/backup', ...spaceApi, spaceHandler(async (req, res) => {
+    const { name, meta, cname } = getOwnDb(req);
+    const { info } = await assertCanManage(req, cname, { kind: 'database' });
+    if (!info.State?.Running) throw httpError(409, 'La base está detenida: iníciala para respaldarla');
+    const tmp = path.join(SPACE_TMP_DIR, `${crypto.randomUUID()}.sql.gz`);
+    const pass = dbPassword(meta);
+    const gzip = zlib.createGzip();
+    const file = fs.createWriteStream(tmp);
+    gzip.pipe(file);
+    try {
+        const cmd = meta.engine === 'postgres'
+            ? ['pg_dump', '-U', 'app', '-d', meta.dbName, '--no-owner']
+            : ['mariadb-dump', '-uapp', '--single-transaction', '--routines', '--triggers', meta.dbName];
+        const r = await execIn(cname, cmd, { env: meta.engine === 'postgres' ? [`PGPASSWORD=${pass}`] : [`MYSQL_PWD=${pass}`], timeoutMs: SPACE_BACKUP_TIMEOUT_MS, stdout: gzip });
+        gzip.end();
+        await new Promise((resolve, reject) => { file.on('finish', resolve); file.on('error', reject); });
+        if (r.code !== 0) throw httpError(500, 'El respaldo falló dentro de la base. Revisa sus logs.');
+    } catch (e) {
+        gzip.destroy(); file.destroy();
+        await fs.promises.rm(tmp, { force: true });
+        if (e.message === 'TIMEOUT') throw httpError(504, 'El respaldo tardó más de 90 segundos. La base es demasiado grande para descargarla desde el navegador; avísale al administrador.');
+        throw e;
+    }
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
+    res.setHeader('Cache-Control', 'no-store');
+    res.download(tmp, `${name}-${stamp}.sql.gz`, () => { fs.promises.rm(tmp, { force: true }).catch(() => {}); });
+}));
+
+// Vincular a una app: escribe DATABASE_URL y DB_* en sus variables y la conecta a la red privada
+app.post('/space/databases/:name/link', ...spaceApi, spaceHandler(async (req, res) => {
+    const { name, meta, cname } = getOwnDb(req);
+    const { subdomain } = await assertCanManage(req, String(req.body?.appId || ''), { kind: 'app' });
+    const spec = SPACE_DB_ENGINES[meta.engine];
+    const password = dbPassword(meta);
+    const values = {
+        DATABASE_URL: `${spec.scheme}://${meta.user}:${encodeURIComponent(password)}@${cname}:${spec.port}/${meta.dbName}`,
+        DB_HOST: cname, DB_PORT: String(spec.port), DB_USER: meta.user, DB_PASSWORD: password, DB_NAME: meta.dbName,
+    };
+    const current = getDeployEnv(subdomain);
+    const conflicts = current.filter(v => v.key in values && v.value !== values[v.key]).map(v => v.key);
+    if (conflicts.length && req.body?.overwrite !== true) {
+        return res.status(409).json({ error: `La app ya tiene ${conflicts.join(', ')}. Confirma para reemplazarlas.`, conflicts });
+    }
+    const next = [...current.filter(v => !(v.key in values)), ...Object.entries(values).map(([key, value]) => ({ key, value }))];
+    setDeployEnv(subdomain, String(req.space.userId), next);
+    // Los contenedores actuales de la app entran a la red privada ya (los nuevos, en cada deploy)
+    const containers = await docker.listContainers({ all: true });
+    const appContainers = userDeploys(req.space.userId, containers).find(d => d.subdomain === subdomain)?.containers || [];
+    for (const c of appContainers.filter(c => (c.Labels['deploy.role'] || 'app') !== 'frontend')) await attachToSpaceNetwork(req.space.userId, c.Id);
+    console.log(`[Spaces] ${req.space.userId}: base "${name}" vinculada a ${subdomain} (${Object.keys(values).join(', ')})`);
+    res.json({ ok: true, subdomain, keys: Object.keys(values), needsRedeploy: true });
+}));
+
+// Borrar: la UI pide escribir el nombre; aquí también (?confirm=<nombre>)
+app.delete('/space/databases/:name', ...spaceApi, spaceHandler(async (req, res) => {
+    const { name, cname, meta } = getOwnDb(req);
+    if (req.query.confirm !== name) throw httpError(400, 'Escribe el nombre de la base para confirmar');
+    try { await docker.getContainer(cname).remove({ force: true }); } catch { /* ya no existía */ }
+    try { await docker.getVolume(meta.volume).remove(); } catch (e) { console.warn(`[Spaces] volumen ${meta.volume}: ${e.message}`); }
+    const all = readSpaceDbs();
+    if (all[req.space.userId]) { delete all[req.space.userId][name]; writeSpaceDbs(all); }
+    dbSizeCache.delete(cname);
+    console.log(`[Spaces] ${req.space.userId}: base "${name}" borrada`);
+    res.json({ ok: true });
+}));
+
+// Al purgar un espacio: bases, volúmenes, red y dominios del usuario
+async function purgeSpaceExtras(userId) {
+    const id = String(userId);
+    const containers = await docker.listContainers({ all: true });
+    for (const c of userDbContainers(id, containers)) { try { await docker.getContainer(c.Id).remove({ force: true }); } catch { /* sigue */ } }
+    const dbs = userSpaceDbs(id);
+    for (const meta of Object.values(dbs)) { try { await docker.getVolume(meta.volume).remove(); } catch { /* sigue */ } }
+    const all = readSpaceDbs(); delete all[id]; writeSpaceDbs(all);
+    try { await docker.getNetwork(spaceNetName(id)).remove(); } catch { /* no existía */ }
+    const domains = readCustomDomains();
+    let removedDomains = 0;
+    for (const [d, v] of Object.entries(domains)) if (v.userId === id) { delete domains[d]; removedDomains++; }
+    writeCustomDomains(domains);
+    return { databases: Object.keys(dbs).length, domains: removedDomains };
 }
 
 app.listen(4000, () => {

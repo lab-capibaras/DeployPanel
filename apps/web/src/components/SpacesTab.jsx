@@ -91,6 +91,8 @@ function LimitFields({ values, onChange, ranges }) {
         {field('ramMb', 'RAM máxima', 'MB en total')}
         {field('diskMb', 'Disco', 'MB')}
         {field('maxDeploys', 'Deploys', 'máximo')}
+        {field('maxDomains', 'Dominios', 'propios')}
+        {field('maxDbs', 'Bases de datos', 'propias')}
       </div>
       <label style={{ display: 'block' }}>
         <span style={{ ...muted, display: 'block', marginBottom: 6 }}>Nota (solo la ves tú)</span>
@@ -100,7 +102,7 @@ function LimitFields({ values, onChange, ranges }) {
   );
 }
 
-const toBody = (v) => ({ ramMb: Number(v.ramMb), diskMb: Number(v.diskMb), maxDeploys: Number(v.maxDeploys), note: v.note });
+const toBody = (v) => ({ ramMb: Number(v.ramMb), diskMb: Number(v.diskMb), maxDeploys: Number(v.maxDeploys), maxDomains: Number(v.maxDomains), maxDbs: Number(v.maxDbs), note: v.note });
 
 /* ─── Habilitar espacio ─── */
 function CreateModal({ defaults, ranges, onClose, onCreated, onLocked }) {
@@ -218,7 +220,7 @@ function CreateModal({ defaults, ranges, onClose, onCreated, onLocked }) {
 /* ─── Editar límites ─── */
 function EditModal({ space, ranges, onClose, onSaved, onLocked }) {
   const call = useCall(onLocked);
-  const [limits, setLimits] = useState({ ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys, note: space.note || '' });
+  const [limits, setLimits] = useState({ ramMb: space.ramMb, diskMb: space.diskMb, maxDeploys: space.maxDeploys, maxDomains: space.maxDomains, maxDbs: space.maxDbs, note: space.note || '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -274,7 +276,7 @@ function RemoveModal({ space, onClose, onRemoved, onLocked }) {
       <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer', color: 'var(--px-white)', fontSize: 14 }}>
         <input type="checkbox" checked={purge} onChange={(e) => setPurge(e.target.checked)} style={{ marginTop: 3 }} />
         <span>Borrar también sus archivos y contenedores
-          {purge && <span style={{ display: 'block', color: RED, fontSize: 12, marginTop: 4 }}>Se eliminan sus {space.usage.deploys} deploys (con sus bases de datos) y {fmtBytes(space.usage.diskBytes)} de archivos. No se puede deshacer.</span>}
+          {purge && <span style={{ display: 'block', color: RED, fontSize: 12, marginTop: 4 }}>Se eliminan sus {space.usage.deploys} deploys, sus {space.usage.databases ?? 0} bases de datos propias con sus datos, sus dominios, su red privada y {fmtBytes(space.usage.diskBytes)} de archivos. No se puede deshacer.</span>}
         </span>
       </label>
       {error && <p style={{ color: RED, fontSize: 13, margin: '12px 0 0' }}>{error}</p>}
@@ -297,7 +299,7 @@ export default function SpacesTab({ onLocked }) {
   if (!data) return <p style={muted}>Cargando...</p>;
 
   async function toggleSuspend(s) {
-    if (!s.suspended && !confirm(`¿Suspender a @${s.login || s.userId}? Sus contenedores se detienen y no podrá desplegar.`)) return;
+    if (!s.suspended && !confirm(`¿Suspender a @${s.login || s.userId}? Sus apps y sus bases de datos se detienen y no podrá desplegar.`)) return;
     try {
       const d = await call(`/spaces/${s.userId}/${s.suspended ? 'resume' : 'suspend'}`, { method: 'POST' });
       if (d) setNotice(s.suspended ? `@${s.login || s.userId} puede volver a desplegar` : `Espacio suspendido · ${d.stopped} contenedores detenidos`);
@@ -323,11 +325,11 @@ export default function SpacesTab({ onLocked }) {
         {data.spaces.length === 0 ? (
           <p style={{ ...muted, padding: 24, margin: 0, textAlign: 'center' }}>Nadie tiene un espacio todavía.</p>
         ) : (
-          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 860 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 1000 }}>
             <thead>
               <tr>
                 <th style={th}>Usuario</th><th style={th}>Correo</th><th style={th}>RAM</th><th style={th}>Disco</th>
-                <th style={th}>Deploys</th><th style={th}>Estado</th><th style={th} />
+                <th style={th}>Deploys</th><th style={th}>Dominios</th><th style={th}>Bases</th><th style={th}>Estado</th><th style={th} />
               </tr>
             </thead>
             <tbody>
@@ -350,6 +352,8 @@ export default function SpacesTab({ onLocked }) {
                   </td>
                   <td style={td}><Bar used={s.usage.diskBytes} total={s.diskMb * MB} label={`${fmtBytes(s.usage.diskBytes)} / ${fmtBytes(s.diskMb * MB)}`} /></td>
                   <td style={{ ...td, whiteSpace: 'nowrap', color: s.usage.deploys > s.maxDeploys ? AMBER : 'var(--px-white)' }}>{s.usage.deploys} / {s.maxDeploys}</td>
+                  <td style={{ ...td, whiteSpace: 'nowrap' }}>{s.usage.domains ?? 0} / {s.maxDomains}</td>
+                  <td style={{ ...td, whiteSpace: 'nowrap' }}>{s.usage.databases ?? 0} / {s.maxDbs}</td>
                   <td style={td}>
                     <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: s.suspended ? AMBER : GREEN }}>
                       ● {s.suspended ? 'Suspendido' : 'Activo'}
