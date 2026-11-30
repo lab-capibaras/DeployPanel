@@ -5,7 +5,7 @@
 //     sin conexión, sirve el shell cacheado para que la app abra igual.
 //   · /assets/* (JS/CSS con hash de Vite): cache-first; el nombre cambia en cada build.
 //   · Íconos, posters y demás estáticos: stale-while-revalidate.
-//   · Nunca se cachea: /api (datos y OAuth), /webhook, /hooks, videos .mp4 (el
+//   · Nunca se cachea: /api y /auth (datos y login), /webhook, /hooks, videos .mp4 (el
 //     navegador los pide con Range y el SW rompería la reproducción) ni otros orígenes.
 
 const VERSION = 'stardest-v1';
@@ -37,8 +37,9 @@ const BYPASS = [/^\/api\//, /^\/webhook/, /^\/hooks\//, /\.mp4$/, /^\/sw\.js$/];
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET') return;
   const url = new URL(req.url);
+  // Login y API: directo a la red, sin pasar por el service worker
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/') || req.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
   if (BYPASS.some((re) => re.test(url.pathname))) return;
 
