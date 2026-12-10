@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from '../i18n';
-import { DeployIcon, ShieldIcon, GlobeIcon, ChartIcon, CommitIcon, BuildIcon } from '../components/Icons';
 import BrandMark from '../components/BrandMark';
 import VideoBackground from '../components/VideoBackground';
 
@@ -44,9 +43,6 @@ const container = { maxWidth: 1200, margin: '0 auto' };
 export default function Home() {
   const h = useTranslation().home;
 
-  const featureIcons = [<DeployIcon size={24}/>, <ShieldIcon size={24}/>, <GlobeIcon size={24}/>, <ChartIcon size={24}/>];
-  const stepIcons = [<CommitIcon size={22}/>, <BuildIcon size={22}/>, <GlobeIcon size={22}/>];
-
   return (
     <div className="page-transition" style={{ overflowX: 'hidden' }}>
       <VideoBackground />
@@ -82,9 +78,6 @@ export default function Home() {
             {h.cards.map((c, i) => (
               <Reveal key={c.title} delay={i * 70} style={{ height: '100%' }}>
                 <div className="tv-card" style={{ padding: 'clamp(28px, 4vw, 40px)', height: '100%', boxSizing: 'border-box' }}>
-                  <div style={{ width: 52, height: 52, borderRadius: 14, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--px-accent-soft)', color: 'var(--px-accent)', marginBottom: 28 }}>
-                    {featureIcons[i]}
-                  </div>
                   <h3 style={{ fontWeight: 700, fontSize: 24, color: 'var(--px-white)', margin: '0 0 12px', letterSpacing: '-0.02em' }}>{c.title}</h3>
                   <p style={{ fontSize: 16, color: 'var(--px-muted)', margin: 0, lineHeight: 1.65 }}>{c.desc}</p>
                 </div>
@@ -102,10 +95,7 @@ export default function Home() {
             {h.timeline_steps.map((s, i) => (
               <Reveal key={s.title} delay={i * 80} style={{ height: '100%' }}>
                 <div className="tv-card" style={{ padding: 32, height: '100%', boxSizing: 'border-box' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 32 }}>
-                    <span style={{ fontWeight: 800, fontSize: 56, lineHeight: 1, letterSpacing: '-0.04em', color: 'var(--px-accent)' }}>{String(i + 1).padStart(2, '0')}</span>
-                    <span style={{ color: 'var(--px-muted)' }}>{stepIcons[i]}</span>
-                  </div>
+                  <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1, letterSpacing: '-0.04em', color: 'var(--px-accent)', marginBottom: 32 }}>{i + 1}</div>
                   <h3 style={{ fontWeight: 700, fontSize: 21, color: 'var(--px-white)', margin: '0 0 10px', letterSpacing: '-0.015em' }}>{s.title}</h3>
                   <p style={{ fontSize: 15, color: 'var(--px-muted)', margin: 0, lineHeight: 1.65 }}>{s.desc}</p>
                 </div>
@@ -124,10 +114,9 @@ export default function Home() {
             border: '1px solid rgba(255,255,255,0.18)', boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.25), 0 24px 64px rgba(41,98,255,0.25)',
             backdropFilter: 'var(--px-glass-blur)', WebkitBackdropFilter: 'var(--px-glass-blur)',
           }}>
-            <h2 style={{ fontWeight: 800, fontSize: 'clamp(34px, 5.5vw, 64px)', margin: '0 auto 18px', letterSpacing: '-0.035em', lineHeight: 1.05, maxWidth: 820 }}>{h.cta_title}</h2>
-            <p style={{ fontSize: 'clamp(16px, 1.6vw, 19px)', margin: '0 auto 36px', lineHeight: 1.6, maxWidth: 600, color: 'rgba(255,255,255,0.85)' }}>{h.cta_sub}</p>
+            <h2 style={{ fontWeight: 800, fontSize: 'clamp(34px, 5.5vw, 64px)', margin: '0 auto 36px', letterSpacing: '-0.035em', lineHeight: 1.05, maxWidth: 820 }}>{h.cta_title}</h2>
             <Link to="/deploy" style={{
-              display: 'inline-flex', alignItems: 'center', gap: 10, textDecoration: 'none',
+              display: 'inline-flex', alignItems: 'center', textDecoration: 'none',
               padding: '15px 32px', borderRadius: 999, background: '#fff', color: '#131722',
               fontSize: 17, fontWeight: 700, transition: 'transform 0.15s ease',
             }}
@@ -135,7 +124,6 @@ export default function Home() {
               onMouseLeave={e => { e.currentTarget.style.transform = 'none'; }}
             >
               {h.cta_btn}
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
             </Link>
           </div>
         </Reveal>

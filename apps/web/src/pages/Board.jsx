@@ -530,10 +530,7 @@ function BoardList() {
     <div className="page-transition" style={{ maxWidth: 1100, margin: '0 auto', padding: '48px 24px 80px' }}>
       <VideoBackground veil="strong" />
       <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap', marginBottom: 28 }}>
-        <div>
-          <h1 style={{ fontSize: 'clamp(32px, 5vw, 52px)', fontWeight: 800, letterSpacing: '-0.035em', margin: 0, color: 'var(--px-white)' }}>{b.title}</h1>
-          <p style={{ ...muted, margin: '6px 0 0' }}>{b.subtitle}</p>
-        </div>
+        <h1 style={{ fontSize: 'clamp(32px, 5vw, 52px)', fontWeight: 800, letterSpacing: '-0.035em', margin: 0, color: 'var(--px-white)' }}>{b.title}</h1>
         <div style={{ display: 'flex', gap: 8 }}>
           <button style={btn()} onClick={() => create(true)}>{b.from_deploys}</button>
           <button style={btn('primary')} onClick={() => create(false)}>{b.new_board}</button>

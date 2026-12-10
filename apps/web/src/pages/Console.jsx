@@ -475,9 +475,7 @@ export default function Console() {
       <VideoBackground veil="strong" />
       <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap', marginBottom: 24 }}>
         <div>
-          <span className="px-badge" style={{ display: 'inline-block', marginBottom: 14 }}>Admin</span>
           <h1 style={{ fontSize: 'clamp(32px, 5vw, 52px)', fontWeight: 800, letterSpacing: '-0.035em', margin: 0, color: 'var(--px-white)' }}>Console</h1>
-          <p style={{ ...muted, margin: '6px 0 0' }}>Administración de StarDest</p>
         </div>
         <button style={btn()} onClick={lock}>Bloquear</button>
       </div>

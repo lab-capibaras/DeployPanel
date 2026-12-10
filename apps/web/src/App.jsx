@@ -28,14 +28,14 @@ function usePrefs() {
 ═══════════════════════════════════════════════════════════ */
 const NAV_TOOLS = {
   es: [
-    { to: '/deploy', label: 'Despliegue', desc: 'Despliega tu código en segundos',   icon: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" /> },
-    { to: '/board', label: 'Pizarra',    desc: 'Diseña tu arquitectura visualmente',       icon: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /> },
-    { to: '#', label: 'Dominios',   desc: 'Configura URLs y certificados',             icon: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" /> },
+    { to: '/deploy', label: 'Despliegue' },
+    { to: '/board', label: 'Pizarra' },
+    { to: '#', label: 'Dominios' },
   ],
   en: [
-    { to: '/deploy', label: 'Deploy',     desc: 'Ship your code in seconds',          icon: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z" /> },
-    { to: '/board', label: 'Board',       desc: 'Design your architecture visually',       icon: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /> },
-    { to: '#', label: 'Domains',     desc: 'Set up URLs and certificates',            icon: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" /> },
+    { to: '/deploy', label: 'Deploy' },
+    { to: '/board', label: 'Board' },
+    { to: '#', label: 'Domains' },
   ],
 };
 
@@ -546,17 +546,11 @@ function ToolsMenu() {
 
 function ToolLink({ tool, onSelect }) {
   return (
-    <Link to={tool.to} onClick={onSelect} style={{ textDecoration: 'none', display: 'flex', alignItems: 'flex-start', gap: 14, padding: 14, borderRadius: 12, transition: 'background 0.15s' }}
+    <Link to={tool.to} onClick={onSelect} style={{ textDecoration: 'none', display: 'flex', padding: 14, borderRadius: 12, transition: 'background 0.15s' }}
       onMouseEnter={hoverOn}
       onMouseLeave={hoverOff}
     >
-      <div style={{ flexShrink: 0, width: 40, height: 40, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 10, background: 'var(--px-accent-soft)', color: 'var(--px-accent)' }}>
-        <svg style={{ width: 20, height: 20 }} fill="none" viewBox="0 0 24 24" stroke="currentColor">{tool.icon}</svg>
-      </div>
-      <div>
-        <div style={{ fontWeight: 700, fontSize: 15, color: 'var(--px-white)', marginBottom: 3 }}>{tool.label}</div>
-        <div style={{ fontSize: 13, color: 'var(--px-muted)', lineHeight: 1.45 }}>{tool.desc}</div>
-      </div>
+      <span style={{ fontWeight: 700, fontSize: 15, color: 'var(--px-white)' }}>{tool.label}</span>
     </Link>
   );
 }
@@ -564,23 +558,21 @@ function ToolLink({ tool, onSelect }) {
 // Solo cosmético: la protección real está en el backend (/admin/* responde 404 a no-admins).
 // Componente aparte para que el Navbar memoizado no se suscriba a useAuth.
 const CONSOLE_TOOL = {
-  es: { to: '/console', label: 'Console', desc: 'Administración de la plataforma' },
-  en: { to: '/console', label: 'Console', desc: 'Platform administration' },
+  es: { to: '/console', label: 'Console' },
+  en: { to: '/console', label: 'Console' },
 };
-const CONSOLE_ICON = <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />;
 const FILES_TOOL = {
-  es: { to: '/files', label: 'Archivos', desc: 'Gestor de archivos del servidor' },
-  en: { to: '/files', label: 'Files',    desc: 'Server file manager' },
+  es: { to: '/files', label: 'Archivos' },
+  en: { to: '/files', label: 'Files' },
 };
-const FILES_ICON = <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />;
 
 function AdminToolLink({ lang, onSelect }) {
   const { user } = useAuth();
   if (!user?.isAdmin) return null;
   return (
     <>
-      <ToolLink tool={{ ...CONSOLE_TOOL[lang], icon: CONSOLE_ICON }} onSelect={onSelect} />
-      <ToolLink tool={{ ...FILES_TOOL[lang], icon: FILES_ICON }} onSelect={onSelect} />
+      <ToolLink tool={CONSOLE_TOOL[lang]} onSelect={onSelect} />
+      <ToolLink tool={FILES_TOOL[lang]} onSelect={onSelect} />
     </>
   );
 }

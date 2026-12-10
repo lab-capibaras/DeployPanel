@@ -21,11 +21,7 @@ export default function Files() {
       <FileManager
         base="/admin/files"
         heading={(
-          <div>
-            <span className="px-badge" style={{ display: 'inline-block', marginBottom: 14 }}>Admin</span>
-            <h1 style={{ fontSize: 'clamp(32px, 5vw, 52px)', fontWeight: 800, letterSpacing: '-0.035em', margin: 0, color: 'var(--px-white)' }}>Archivos</h1>
-            <p style={{ color: 'var(--px-muted)', fontSize: 13, margin: '6px 0 0' }}>Almacenamiento del servidor</p>
-          </div>
+          <h1 style={{ fontSize: 'clamp(32px, 5vw, 52px)', fontWeight: 800, letterSpacing: '-0.035em', margin: 0, color: 'var(--px-white)' }}>Archivos</h1>
         )}
       />
     </div>

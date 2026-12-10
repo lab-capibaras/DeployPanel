@@ -436,7 +436,7 @@ export default function Dashboard() {
                         {dash.title}
                     </h1>
                     <p style={{ fontSize: 15, color: 'var(--px-muted)', margin: '10px 0 0' }}>
-                        {String(deploys.length).padStart(2, '0')} — {deploys.length !== 1 ? dash.projects_many : dash.projects_one}
+                        {deploys.length} {deploys.length !== 1 ? dash.projects_many : dash.projects_one}
                     </p>
                 </div>
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>

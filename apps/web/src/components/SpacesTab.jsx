@@ -239,7 +239,7 @@ function EditModal({ space, ranges, onClose, onSaved, onLocked }) {
   return (
     <Modal title={`Límites de @${space.login || space.userId}`} onClose={onClose} busy={busy}>
       <LimitFields values={limits} onChange={setLimits} ranges={ranges} />
-      <p style={{ ...muted, fontSize: 12, margin: '12px 0 0' }}>Bajar un límite no borra nada: solo impide deploys o subidas nuevas hasta que vuelva a caber.</p>
+      <p style={{ ...muted, fontSize: 12, margin: '12px 0 0' }}>Bajar un límite no borra nada. Solo impide deploys o subidas nuevas hasta que vuelva a caber.</p>
       {error && <p style={{ color: RED, fontSize: 13, margin: '12px 0 0' }}>{error}</p>}
       <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 20 }}>
         <button style={btn()} disabled={busy} onClick={onClose}>Cancelar</button>
@@ -383,7 +383,7 @@ export default function SpacesTab({ onLocked }) {
       )}
       {modal?.type === 'remove' && (
         <RemoveModal space={modal.space} onClose={close} onLocked={onLocked}
-          onRemoved={(d) => { close(); setNotice(d.purged ? `Espacio quitado · ${d.removedContainers} contenedores y sus archivos borrados` : 'Espacio quitado · se conservan sus archivos y deploys'); reload(); }} />
+          onRemoved={(d) => { close(); setNotice(d.purged ? `Espacio quitado. Se borraron ${d.removedContainers} contenedores y sus archivos.` : 'Espacio quitado. Se conservan sus archivos y deploys.'); reload(); }} />
       )}
     </div>
   );

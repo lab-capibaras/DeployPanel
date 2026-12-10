@@ -17,7 +17,7 @@ export default function RootDirPicker({ value, onChange, candidates, loading, on
   const t = useTranslation().deploy.root;
   const several = candidates?.length > 1;
   const selected = candidates?.some(c => c.path === value) ? value : '';
-  const label = (c) => `${c.path === '.' ? t.root_name : c.path} — ${t.kinds[c.kind] || t.kinds.unknown}${c.hint ? ` · ${c.hint}` : ''}`;
+  const label = (c) => `${c.path === '.' ? t.root_name : c.path} (${t.kinds[c.kind] || t.kinds.unknown})${c.hint ? ` · ${c.hint}` : ''}`;
 
   return (
     <div>

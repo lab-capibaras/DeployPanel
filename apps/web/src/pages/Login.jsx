@@ -104,7 +104,7 @@ function Login() {
             onMouseEnter={e => e.currentTarget.style.color = 'var(--px-white)'}
             onMouseLeave={e => e.currentTarget.style.color = 'var(--px-muted)'}
           >
-            ← {l.back_home || 'Volver al inicio'}
+            {l.back_home || 'Volver al inicio'}
           </Link>
         </div>
       </div>
@@ -149,7 +149,6 @@ function OAuthButton({ href, icon, label }) {
       )}
       {icon}
       <span style={{ flex: 1 }}>{label}</span>
-      <span style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 13, opacity: hov ? 1 : 0, transform: hov ? 'translateX(0)' : 'translateX(-6px)', transition: 'opacity 0.2s ease, transform 0.2s ease' }}>→</span>
     </a>
   );
 }

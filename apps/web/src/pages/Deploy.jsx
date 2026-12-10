@@ -510,18 +510,16 @@ export default function Deploy() {
 
         {/* Header */}
         <div className="fade-up" style={{ textAlign: 'center', marginBottom: 40 }}>
-          <span className="px-badge" style={{ display: 'inline-block', marginBottom: 20 }}>{d.badge}</span>
           <h1 style={{
             fontWeight: 800,
             fontSize: 'clamp(34px, 6vw, 60px)',
             color: textTitle,
-            margin: '0 0 14px',
+            margin: 0,
             lineHeight: 1.02,
             letterSpacing: '-0.04em',
           }}>
             {d.title_1} {d.title_2}
           </h1>
-          <p style={{ fontSize: 18, color: textMuted, margin: 0 }}>{d.subtitle}</p>
         </div>
 
         <div className="w-full max-w-2xl fade-up fade-up-1">
@@ -852,9 +850,6 @@ export default function Deploy() {
                   }}
                 >
                   {d.form.submit}
-                  <svg style={{ width: 16, height: 16 }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M9 5l7 7-7 7" />
-                  </svg>
                 </button>
               </form>
             )}
@@ -862,10 +857,7 @@ export default function Deploy() {
             {/* ======= CONFIRM ======= */}
             {mode === 'git' && phase === 'confirm' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-                <div>
-                  <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 26, color: textTitle, margin: '0 0 6px', letterSpacing: '-0.025em' }}>{d.confirm.title}</h2>
-                  <p style={{ fontFamily: "'Inter',sans-serif", fontSize: 16, color: textMuted, margin: 0 }}>{d.confirm.sub}</p>
-                </div>
+                <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 26, color: textTitle, margin: 0, letterSpacing: '-0.025em' }}>{d.confirm.title}</h2>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   {[
                     { label: d.confirm.repo,   value: `${parsedRepo?.owner}/${parsedRepo?.repo}` },
@@ -981,8 +973,7 @@ export default function Deploy() {
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
                   </svg>
                 </div>
-                <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 28, color: textTitle, margin: '0 0 8px', letterSpacing: '-0.025em' }}>{d.success.title}</h2>
-                <p style={{ fontFamily: "'Inter',sans-serif", fontSize: 16, color: textMuted, margin: '0 0 28px' }}>{d.success.sub}</p>
+                <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 28, color: textTitle, margin: '0 0 28px', letterSpacing: '-0.025em' }}>{d.success.title}</h2>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 28, textAlign: 'left' }}>
                   {[
@@ -1322,9 +1313,6 @@ export default function Deploy() {
                       }}
                     >
                       {u.submit}
-                      <svg style={{ width: 16, height: 16 }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M9 5l7 7-7 7" />
-                      </svg>
                     </button>
                   </form>
                 )}
@@ -1332,10 +1320,7 @@ export default function Deploy() {
                 {/* ── Upload CONFIRM ── */}
                 {uploadPhase === 'confirm' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-                    <div>
-                      <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 26, color: textTitle, margin: '0 0 6px', letterSpacing: '-0.025em' }}>{u.confirm_title}</h2>
-                      <p style={{ fontFamily: "'Inter',sans-serif", fontSize: 16, color: textMuted, margin: 0 }}>{u.confirm_sub}</p>
-                    </div>
+                    <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 26, color: textTitle, margin: 0, letterSpacing: '-0.025em' }}>{u.confirm_title}</h2>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                       {[
                         { label: u.confirm_file, value: uploadFile?.name },
@@ -1422,8 +1407,7 @@ export default function Deploy() {
                     <div style={{ width: 56, height: 56, borderRadius: 999, background: 'transparent', border: '1px solid #10b981', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 24px' }}>
                       <svg style={{ width: 28, height: 28, color: '#10b981' }} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" /></svg>
                     </div>
-                    <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 28, color: textTitle, margin: '0 0 8px', letterSpacing: '-0.025em' }}>{u.success_title}</h2>
-                    <p style={{ fontFamily: "'Inter',sans-serif", fontSize: 16, color: textMuted, margin: '0 0 28px' }}>{u.success_sub}</p>
+                    <h2 style={{ fontFamily: "'Inter',sans-serif", fontWeight: 800, fontSize: 28, color: textTitle, margin: '0 0 28px', letterSpacing: '-0.025em' }}>{u.success_title}</h2>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 28, textAlign: 'left' }}>
                       {[
                         { label: u.success_file,   value: uploadFile?.name },

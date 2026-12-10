@@ -84,7 +84,7 @@ export default function DeployLogs({ subdomain, onDone, onFail }) {
         <span style={{ width: 10, height: 10, borderRadius: '50%', background: status === 'fail' ? '#ef4444' : '#fbbf24' }} />
         <span style={{ width: 10, height: 10, borderRadius: '50%', background: status === 'done' ? '#10b981' : 'var(--px-border-glow)' }} />
         <span style={{ fontSize: 11, color: 'var(--px-muted)', marginLeft: 4 }}>
-          {subdomain}.stardest.com — {p.log_label}
+          {subdomain}.stardest.com
         </span>
         {status === 'running' && (
           <span style={{
