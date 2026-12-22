@@ -10,6 +10,8 @@ import VideoBackground from '../components/VideoBackground';
 import RocketLaunch from '../components/RocketLaunch';
 import EnvEditor from '../components/EnvEditor';
 import RootDirPicker from '../components/RootDirPicker';
+import StoragePicker from '../components/StoragePicker';
+import { chosenPaths } from '../lib/storage';
 import { toPayload } from '../lib/envRows';
 
 // Mismas reglas que normalizeRootDir en el builder (que es quien decide)
@@ -42,6 +44,12 @@ export default function Deploy() {
   const [inspecting, setInspecting] = useState(false);
   const [rootDirError, setRootDirError] = useState('');
   const inspectSeq = useRef(0); // descarta respuestas de un repo/rama que ya no es el actual
+  // Almacenamiento: rutas escritas a mano y sugeridas que el usuario desmarcó
+  const [storageManual, setStorageManual] = useState([]);
+  const [storageUnchecked, setStorageUnchecked] = useState([]);
+  // Sugeridas para la carpeta elegida (VOLUME del Dockerfile, volumes: del compose)
+  const storageSuggestions = rootCandidates?.find(c => c.path === (rootDir.trim() || '.'))?.volumes || [];
+  const storagePaths = chosenPaths(storageSuggestions, storageManual, storageUnchecked);
   // Espacio del usuario (si el admin le dio uno): memoria por deploy
   const [space, setSpace] = useState(null);
   const [memoryMb, setMemoryMb] = useState('256');
@@ -244,7 +252,7 @@ export default function Deploy() {
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ ...formData, rootDir: rootDir.trim() || '.', ...(space ? { memoryMb: Number(memoryMb) } : {}), ...buildEnvBody() }),
+      body: JSON.stringify({ ...formData, rootDir: rootDir.trim() || '.', ...(space ? { memoryMb: Number(memoryMb) } : {}), ...buildEnvBody(), ...(storagePaths.length ? { volumes: storagePaths } : {}) }),
     }).then(async (res) => {
       // 400 = variables inválidas · 409 = sin RAM o deploys en su espacio · 429 = rate limit · 503 = deploys en pausa (Console)
       if (res.status === 400 || res.status === 409 || res.status === 429 || res.status === 503) {
@@ -292,6 +300,8 @@ export default function Deploy() {
     setRootCandidates(null);
     setInspecting(false);
     setRootDirError('');
+    setStorageManual([]);
+    setStorageUnchecked([]);
     setErrorMessage('');
     setSuccessUrl('');
     setSubdomainError('');
@@ -726,6 +736,15 @@ export default function Deploy() {
                   error={rootDirError}
                 />
 
+                {/* Almacenamiento persistente */}
+                <StoragePicker
+                  suggestions={storageSuggestions}
+                  manual={storageManual}
+                  onManualChange={setStorageManual}
+                  unchecked={storageUnchecked}
+                  onUncheckedChange={setStorageUnchecked}
+                />
+
                 {/* Subdomain */}
                 <div>
                   <label style={{
@@ -863,6 +882,7 @@ export default function Deploy() {
                     { label: d.confirm.repo,   value: `${parsedRepo?.owner}/${parsedRepo?.repo}` },
                     { label: d.confirm.branch, value: formData.branch },
                     { label: d.confirm.root_dir, value: rootDir.trim() || '.' },
+                    ...(storagePaths.length ? [{ label: t.storage.form_title, value: storagePaths.join(', ') }] : []),
                     ...(space ? [{ label: t.space.memory_label, value: t.space.memory(Number(memoryMb)) }] : []),
                     { label: d.confirm.url,    value: `https://${formData.subdomain}.stardest.com`, accent: true },
                   ].map(({ label, value, accent }) => (

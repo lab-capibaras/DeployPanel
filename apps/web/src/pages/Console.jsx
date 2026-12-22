@@ -5,7 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import VideoBackground from '../components/VideoBackground';
 import SpacesTab from '../components/SpacesTab';
-import { adminAction, useAdminData } from '../lib/adminApi';
+import { adminAction, adminFetch, TotpRequired, useAdminData } from '../lib/adminApi';
 
 /* ─── Formato ─── */
 function fmtBytes(n) {
@@ -257,7 +257,7 @@ function DeploysTab({ onLocked }) {
   }
 
   async function removeDeploy(sub) {
-    const typed = prompt(`Esto elimina "${sub}" con su base de datos. Escribe el subdominio para confirmar:`);
+    const typed = prompt(`Esto elimina los contenedores de "${sub}". Sus volúmenes de datos se conservan y se borran aparte en Volúmenes. Escribe el subdominio para confirmar:`);
     if (typed !== sub) return;
     await adminAction(`/deploys/${sub}`, { method: 'DELETE' }, onLocked);
     reload();
@@ -443,10 +443,86 @@ function MaintenanceTab({ onLocked }) {
 }
 
 /* ─── Página ─── */
+/* ─── Volúmenes: datos persistentes de los deploys ─── */
+function VolumesTab({ onLocked }) {
+  const { data, error, reload } = useAdminData('/volumes', onLocked, 60000);
+  const [filter, setFilter] = useState('');
+  const [onlyOrphans, setOnlyOrphans] = useState(false);
+
+  if (error) return <p style={{ color: RED }}>{error}</p>;
+  if (!data) return <p style={muted}>Cargando...</p>;
+
+  const q = filter.trim().toLowerCase();
+  const list = data.volumes.filter(v => (!onlyOrphans || v.orphan)
+    && (!q || [v.name, v.subdomain, v.owner, v.userId, v.mountPath].some(x => String(x || '').toLowerCase().includes(q))));
+  const orphans = data.volumes.filter(v => v.orphan).length;
+
+  async function backup(v) {
+    try {
+      const { url } = await adminFetch(`/volumes/${v.name}/backup-link`, { method: 'POST' });
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${v.name}.tar.gz`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (e) {
+      if (e instanceof TotpRequired) onLocked();
+      else alert(e.message);
+    }
+  }
+
+  async function remove(v) {
+    const typed = prompt(`Esto borra el volumen ${v.name} (${v.subdomain} · ${v.mountPath}) con todos sus datos. Escribe su nombre para confirmar:`);
+    if (typed !== v.name) return;
+    if (await adminAction(`/volumes/${v.name}?confirm=${encodeURIComponent(typed)}`, { method: 'DELETE' }, onLocked)) reload();
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <input
+        value={filter}
+        onChange={(e) => setFilter(e.target.value)}
+        placeholder="Buscar por volumen, subdominio, dueño o ruta..."
+        aria-label="Buscar volúmenes"
+        style={{ padding: '12px 18px', fontSize: 14, borderRadius: 999, outline: 'none', border: '1px solid var(--px-glass-border)', background: 'var(--px-glass-bg)', backdropFilter: 'var(--px-glass-blur)', WebkitBackdropFilter: 'var(--px-glass-blur)', color: 'var(--px-white)' }}
+      />
+      <div style={{ ...muted, display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' }}>
+        <span>{list.length} de {data.volumes.length} volúmenes · {fmtBytes(data.totalBytes)}</span>
+        <label style={{ display: 'flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}>
+          <input type="checkbox" checked={onlyOrphans} onChange={(e) => setOnlyOrphans(e.target.checked)} />
+          Solo huérfanos ({orphans})
+        </label>
+      </div>
+      {list.length === 0 && <p style={muted}>No hay volúmenes que mostrar.</p>}
+      {list.map(v => (
+        <div key={v.name} style={card}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 6 }}>
+            <span style={{ fontWeight: 700, color: 'var(--px-white)' }}>{v.subdomain}</span>
+            <code style={{ fontFamily: mono, fontSize: 13, color: 'var(--px-white)' }}>{v.mountPath}</code>
+            {v.kind === 'database' && <span style={muted}>base de datos</span>}
+            {v.orphan && <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: AMBER }}>Huérfano</span>}
+            {v.inUse && <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: GREEN }}>En uso</span>}
+          </div>
+          <div style={{ ...muted, fontSize: 12, marginBottom: 12, wordBreak: 'break-all' }}>
+            <code style={{ fontFamily: mono }}>{v.name}</code> · {v.owner || v.userId} · {v.sizeBytes == null ? 'tamaño desconocido' : fmtBytes(v.sizeBytes)} · creado {fmtAgo(v.createdAt)}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button style={btn()} onClick={() => backup(v)}>Descargar respaldo</button>
+            <button style={{ ...btn('danger'), opacity: v.inUse ? 0.5 : 1, cursor: v.inUse ? 'not-allowed' : 'pointer' }} disabled={v.inUse} title={v.inUse ? 'Lo usa un contenedor: borra o detén el deploy primero' : undefined}
+              onClick={() => remove(v)}>Borrar</button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 const TABS = [
   { id: 'overview', label: 'Monitoreo' },
   { id: 'deploys', label: 'Deploys' },
   { id: 'spaces', label: 'Espacios' },
+  { id: 'volumes', label: 'Volúmenes' },
   { id: 'activity', label: 'Actividad' },
   { id: 'maintenance', label: 'Mantenimiento' },
 ];
@@ -495,6 +571,7 @@ export default function Console() {
       {tab === 'overview' && <OverviewTab onLocked={onLocked} />}
       {tab === 'deploys' && <DeploysTab onLocked={onLocked} />}
       {tab === 'spaces' && <SpacesTab onLocked={onLocked} />}
+      {tab === 'volumes' && <VolumesTab onLocked={onLocked} />}
       {tab === 'activity' && <ActivityTab onLocked={onLocked} />}
       {tab === 'maintenance' && <MaintenanceTab onLocked={onLocked} />}
     </div>

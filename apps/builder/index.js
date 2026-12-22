@@ -553,54 +553,75 @@ async function importSqlFiles(sqlFiles, dbCredentials) {
     console.log('[DB] Importación SQL completada.');
 }
 
-async function provisionDatabase(subdomain, dbType, repoPath) {
+async function provisionDatabase(subdomain, dbType, repoPath, userId = 'anonymous', logSub = subdomain) {
     const crypto = require('crypto');
-    const dbName = `db_${subdomain}`.replace(/-/g, '_');
-    const dbUser = `user_${subdomain}`.replace(/-/g, '_').substring(0, 16);
-    const dbPassword = crypto.randomBytes(12).toString('hex');
     const containerName = `db-${subdomain}`;
+    const dataPath = DB_DATA_PATHS[dbType === 'mysql' ? 'mysql' : 'postgres'];
+    const fixedVolume = dbVolumeName(userId, subdomain);
+    const port = dbType === 'mysql' ? '3306' : '5432';
+    const credsFrom = (m) => ({
+        containerName, dbType,
+        dbName: m.name, dbUser: m.user, dbPassword: m.password,
+        dbHost: containerName, dbPort: port,
+        adminerUrl: `https://db-${subdomain}.stardest.com`,
+    });
 
     const containers = await docker.listContainers({ all: true });
     const existing = containers.find(c => c.Names.includes(`/${containerName}`));
     if (existing) {
-        // Verificar si hay un contenedor de app vivo asociado a este subdominio.
-        // Si no hay ninguno, esta DB es huérfana de un deploy que nunca terminó con éxito.
-        const hasLiveApp = containers.some(c =>
-            c.Names.includes(`/container-${subdomain}`) ||
-            c.Names.includes(`/container-${subdomain}-backend`) ||
-            c.Names.includes(`/container-${subdomain}-frontend`)
-        );
-
-        if (!hasLiveApp) {
-            console.warn(`[DB] Contenedor ${containerName} existe pero no hay app asociada — es residuo de un deploy fallido. Recreando limpio...`);
-
-            // Borrar la DB huérfana
-            await docker.getContainer(existing.Id).remove({ force: true });
-
-            // Borrar también su Adminer huérfano, si existe
-            const orphanAdminer = containers.find(c => c.Names.includes(`/adminer-${subdomain}`));
-            if (orphanAdminer) {
-                await docker.getContainer(orphanAdminer.Id).remove({ force: true });
+        // La base se reutiliza siempre: no se recrea en cada deploy
+        const labels = existing.Labels || {};
+        const meta = {
+            type: labels['db.type'] || dbType,
+            name: labels['db.name'], user: labels['db.user'], password: labels['db.password'],
+            volume: fixedVolume,
+        };
+        const onFixedVolume = (existing.Mounts || []).some(m => m.Name === fixedVolume);
+        if (onFixedVolume && meta.password) setDbMeta(subdomain, userId, meta);   // por si hay que recrearla
+        if (!onFixedVolume) {
+            deployLog(logSub, 'info', `⚠ La base ${containerName} guarda sus datos en un volumen anónimo: si su contenedor se recrea, `
+                + 'los datos quedan en un volumen huérfano. Migra la base a un volumen fijo (ver "Almacenamiento").');
+        }
+        if (existing.State === 'running') {
+            console.log(`[DB] ${containerName} ya existe y está corriendo, reutilizando...`);
+            return credsFrom(meta);
+        }
+        try {
+            await docker.getContainer(existing.Id).start();
+            console.log(`[DB] ${containerName} estaba detenida (${existing.State}); se volvió a iniciar`);
+            return credsFrom(meta);
+        } catch (e) {
+            if (!onFixedVolume) {
+                // No se toca automáticamente: recrearla dejaría sus datos en el volumen anónimo
+                throw new Error(`La base ${containerName} no arranca (${e.message}) y usa un volumen anónimo. `
+                    + 'Hay que migrarla a mano antes de recrearla.');
             }
-
-            // No retornar aquí — continuar el flujo normal de creación, más abajo
-        } else {
-            console.log(`[DB] Contenedor ${containerName} ya existe y hay una app asociada, reutilizando...`);
-            const labels = existing.Labels;
-            return {
-                containerName,
-                dbType,
-                dbName:     labels['db.name']     || dbName,
-                dbUser:     labels['db.user']     || dbUser,
-                dbPassword: labels['db.password'] || dbPassword,
-                dbHost:     containerName,
-                dbPort:     dbType === 'mysql' ? '3306' : '5432',
-                adminerUrl: `https://db-${subdomain}.stardest.com`,
-            };
+            console.warn(`[DB] ${containerName} no arranca (${e.message}); se recrea con el mismo volumen`);
+            await docker.getContainer(existing.Id).remove({ force: true });   // sin v: el volumen se conserva
         }
     }
 
-    console.log(`[DB] Provisionando ${dbType} para ${subdomain}...`);
+    // Volumen con nombre fijo: si ya existía, trae los datos y las credenciales con que se creó
+    const { created: freshVolume } = await ensureVolume(fixedVolume, volumeLabels(userId, subdomain, dataPath, 'database'));
+    let meta = freshVolume ? null : getDbMeta(subdomain, userId);
+    if (!freshVolume && !meta) {
+        throw new Error(`El volumen ${fixedVolume} de la base ya existe pero no se encontraron sus credenciales. `
+            + 'Revísalo en la Console (Volúmenes) antes de redesplegar.');
+    }
+    if (!meta) {
+        meta = {
+            type: dbType,
+            name: `db_${subdomain}`.replace(/-/g, '_'),
+            user: `user_${subdomain}`.replace(/-/g, '_').substring(0, 16),
+            password: crypto.randomBytes(12).toString('hex'),
+            volume: fixedVolume,
+        };
+    }
+    setDbMeta(subdomain, userId, meta);
+    const dbName = meta.name, dbUser = meta.user, dbPassword = meta.password;
+
+    console.log(`[DB] Provisionando ${dbType} para ${subdomain} (volumen ${fixedVolume}${freshVolume ? ', nuevo' : ', existente'})...`);
+    const volumeMount = { Mounts: [{ Type: 'volume', Source: fixedVolume, Target: dataPath }] };
 
     let dbContainer;
     if (dbType === 'mysql') {
@@ -623,6 +644,7 @@ async function provisionDatabase(subdomain, dbType, repoPath) {
             HostConfig: {
                 NetworkMode:   'deploys_internal_network',
                 RestartPolicy: { Name: 'always' },
+                ...volumeMount,
             }
         });
     } else {
@@ -644,6 +666,7 @@ async function provisionDatabase(subdomain, dbType, repoPath) {
             HostConfig: {
                 NetworkMode:   'deploys_internal_network',
                 RestartPolicy: { Name: 'always' },
+                ...volumeMount,
             }
         });
     }
@@ -651,7 +674,7 @@ async function provisionDatabase(subdomain, dbType, repoPath) {
     await dbContainer.start();
     console.log(`[DB] ${dbType} iniciado: ${containerName}`);
 
-    await new Promise(resolve => setTimeout(resolve, dbType === 'mysql' ? 15000 : 8000));
+    await new Promise(resolve => setTimeout(resolve, Number(process.env.DB_START_WAIT_MS) || (dbType === 'mysql' ? 15000 : 8000)));
 
     // Crear contenedor Adminer para administración web
     const adminerContainerName = `adminer-${subdomain}`;
@@ -696,13 +719,13 @@ async function provisionDatabase(subdomain, dbType, repoPath) {
         adminerUrl: `https://db-${subdomain}.stardest.com`,
     };
 
-    // Importar SQL solo en el primer deploy (no en redeploys que reusan el contenedor)
-    const sqlFiles = findSqlFiles(repoPath);
+    // Importar SQL solo con el volumen recién creado: uno que ya tenía datos no se vuelve a sembrar
+    const sqlFiles = freshVolume ? findSqlFiles(repoPath) : [];
     if (sqlFiles.length > 0) {
         console.log(`[DB] Archivos SQL encontrados: ${sqlFiles.map(f => path.basename(f)).join(', ')}`);
         await importSqlFiles(sqlFiles, credentials);
     } else {
-        console.log('[DB] No se encontraron archivos SQL en el repo.');
+        console.log(freshVolume ? '[DB] No se encontraron archivos SQL en el repo.' : '[DB] El volumen ya tenía datos: no se importan .sql');
     }
 
     return credentials;
@@ -1523,7 +1546,7 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
     // 1. Provisionar DB si aplica (solo se conecta al backend)
     let dbCredentials = null;
     if (dbType) {
-        dbCredentials = await provisionDatabase(subdomain, dbType, backend.buildContext);
+        dbCredentials = await provisionDatabase(subdomain, dbType, backend.buildContext, userId);
     }
 
     // 2. Parchar y construir imagen del BACKEND
@@ -1553,6 +1576,10 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
     // resuelve la versión y se regenera el Dockerfile antes de construir)
     if (isFlutterFrontend) await buildFlutterWithRetry(frontend.buildContext, subdomain, buildFrontend);
     else await buildFrontend();
+
+    // Almacenamiento persistente: en el backend (el frontend es nginx con estáticos)
+    recordSuggestions(subdomain, userId, suggestMountPaths({ dockerfilePath: backend.dockerfilePath, serviceConfig: backend.config }));
+    const storage = await deployMounts(subdomain, userId);
 
     // 4. Limpiar contenedores anteriores (backend, frontend, y el legacy single si existía)
     const containers = await docker.listContainers({ all: true });
@@ -1641,12 +1668,14 @@ async function deployDualService(deployPlan, subdomain, branch, repoUrl, userId,
             } : {}),
             ...backendLimits.labels,
             ...backendDomainLabels,
+            ...storage.labels,
         },
         HostConfig: {
             NetworkMode: "deploys_internal_network",
             RestartPolicy: { Name: "always" },
             Privileged: true,
             ...backendLimits.host,
+            ...(storage.Mounts.length ? { Mounts: storage.Mounts } : {}),
         }
     });
     if (spacePlan) await attachToSpaceNetwork(userId, backendContainer.id).catch(e => console.warn(`[Spaces] red privada: ${e.message}`));
@@ -2477,7 +2506,7 @@ async function deployApp(repoUrl, subdomain, branch, userId = 'anonymous', userE
         if (dbType) {
             console.log(`[DB] Base de datos detectada: ${dbType}`);
             const sqlSearchPath = monorepoApp ? monorepoApp.buildContext : repoPath;
-            dbCredentials = await provisionDatabase(subdomain, dbType, sqlSearchPath);
+            dbCredentials = await provisionDatabase(subdomain, dbType, sqlSearchPath, userId);
             console.log(`[DB] Credenciales listas para ${subdomain}`);
         }
 
@@ -2819,6 +2848,14 @@ EXPOSE ${appPort}
             });
         }
 
+        // Almacenamiento persistente: rutas del registro (las sugeridas solo se proponen).
+        // Antes de quitar el contenedor anterior: si falla, la app que corre no se toca
+        recordSuggestions(subdomain, userId, suggestMountPaths({
+            dockerfilePath: monorepoApp ? monorepoApp.dockerfilePath : path.join(repoPath, 'Dockerfile'),
+            serviceConfig: monorepoApp?.serviceConfig || (compose ? findAppServices(compose)[0]?.config : null),
+        }));
+        const storage = await deployMounts(subdomain, userId);
+
         console.log(`Limpiando versiones anteriores...`);
         // También los de modo doble: al cambiar el Directorio raíz, un deploy frontend+backend
         // puede pasar a ser uno solo, y sus routers de Traefik seguirían respondiendo
@@ -2927,6 +2964,7 @@ EXPOSE ${appPort}
                 } : {}),
                 ...customDomainLabels,
                 ...(spacePlan ? spaceContainerLimits(spacePlan.memoryMb).labels : {}),
+                ...storage.labels,
             },
             HostConfig: {
                 NetworkMode: "deploys_internal_network",
@@ -2934,6 +2972,7 @@ EXPOSE ${appPort}
                 Privileged: true,
                 // Espacio: tope de memoria, sin swap, PIDs y CPU limitados, sin Privileged
                 ...(spacePlan ? spaceContainerLimits(spacePlan.memoryMb).host : {}),
+                ...(storage.Mounts.length ? { Mounts: storage.Mounts } : {}),
             }
         });
 
@@ -3019,6 +3058,20 @@ app.post('/deploy', requireAuth, async (req, res) => {
         catch (e) { return res.status(400).json({ status: 'error', error: e.message, details: e.message }); }
     }
 
+    // Rutas persistentes del formulario: se suman a las que ya tenía el deploy (el formulario no las quita)
+    let volumePaths = null;
+    if (Array.isArray(req.body.volumes) && req.body.volumes.length) {
+        try {
+            const current = getMounts(subdomain, userId).map(m => m.path);
+            const extra = req.body.volumes.filter(p => {
+                try { return !current.includes(normalizeMountPath(p)); } catch { return true; }   // inválida: que la rechace la validación
+            });
+            volumePaths = validateMountPaths([...current, ...extra]);
+        } catch (e) {
+            return res.status(400).json({ status: 'error', error: e.message, details: e.message });
+        }
+    }
+
     // Un subdominio ajeno no se puede pisar: además de su app, se usarían sus variables guardadas
     const ownContainers = await docker.listContainers({ all: true });
     const subdomainNames = [`/container-${subdomain}`, `/container-${subdomain}-backend`, `/container-${subdomain}-frontend`];
@@ -3094,6 +3147,7 @@ app.post('/deploy', requireAuth, async (req, res) => {
     startDeployTracking(userId);
     try {
         if (userEnv) setDeployEnv(subdomain, userId, userEnv);
+        if (volumePaths) setMounts(subdomain, userId, volumePaths);
         const url = await deployApp(repoUrl, subdomain, actualBranch, userId, userEmail, rootDir, { memoryMb });
         saveDeployment(repoUrl, actualBranch, subdomain);
         logger.info({
@@ -3297,6 +3351,24 @@ app.post('/deploy/inspect', requireAuth, inspectLimiter, async (req, res) => {
                 const parts = composeApps.length ? composeApps : topLevel.map(c => c.path);
                 candidates.push({ path: '.', kind: 'monorepo', hint: `${parts.join(' + ')} en un solo subdominio` });
             }
+        }
+
+        // Rutas que probablemente deben persistir: VOLUME del Dockerfile y volumes: del servicio en el compose
+        const composeDoc = contents['.']?.compose ? loadCompose(contents['.'].compose) : null;
+        const composeAppSvcs = composeDoc?.ok ? findAppServices(composeDoc.doc) : [];
+        const contextOf = (svc) => {
+            const b = svc.config.build;
+            const ctx = String(typeof b === 'string' ? b : (b?.context || '.')).replace(/^\.\/+/, '').replace(/\/+$/, '');
+            return ctx === '' ? '.' : ctx;
+        };
+        for (const c of candidates) {
+            const items = dockerfileVolumePaths(contents[c.path]?.Dockerfile).map(p => ({ path: p, source: 'Dockerfile' }));
+            for (const svc of composeAppSvcs) {
+                if (c.kind === 'monorepo' || contextOf(svc) === c.path) {
+                    items.push(...composeServiceVolumePaths(svc.config).map(p => ({ path: p, source: 'docker-compose.yml' })));
+                }
+            }
+            c.volumes = cleanSuggestions(items).slice(0, MAX_MOUNTS);
         }
 
         candidates.sort((a, b) => (a.path === '.' ? -1 : b.path === '.' ? 1 : a.path.localeCompare(b.path)));
@@ -3697,8 +3769,13 @@ app.put('/deploys/:subdomain/env', requireAuth, async (req, res) => {
 
 // Elimina todos los contenedores de un deploy (app, backend/frontend, DB y Adminer).
 // No valida dueño: eso lo hace cada endpoint que la llama.
-async function removeDeployContainers(subdomain, containers) {
+// Los volúmenes nunca se borran con el contenedor (no se pasa v): sus datos se conservan
+// salvo que se pida purgeData, y entonces se borran los del dueño del deploy.
+async function removeDeployContainers(subdomain, containers, { purgeData = false } = {}) {
     const list = containers || await docker.listContainers({ all: true });
+    const appNames = [`/container-${subdomain}`, `/container-${subdomain}-backend`, `/container-${subdomain}-frontend`];
+    const ownerId = list.find(c => c.Names.some(n => appNames.includes(n)))?.Labels?.['deploy.userId']
+        || readVolumes()[subdomain]?.userId;
     const names = [
         `/container-${subdomain}`,
         `/container-${subdomain}-backend`,
@@ -3721,8 +3798,80 @@ async function removeDeployContainers(subdomain, containers) {
     const domains = readCustomDomains();
     const own = Object.keys(domains).filter(d => domains[d].subdomain === subdomain);
     if (own.length) { own.forEach(d => delete domains[d]); writeCustomDomains(domains); }
+    if (purgeData && ownerId) {
+        const vols = await purgeDeployVolumes(subdomain, ownerId);
+        if (vols.length) console.log(`[Volumes] ${subdomain}: datos borrados (${vols.join(', ')})`);
+    }
     return removed;
 }
+
+const wantsPurgeData = (req) => req.query.purgeData === 'true' || req.query.purgeData === '1';
+
+// ── Almacenamiento persistente de un deploy (dueño o admin) ──
+// Dueño: deploy.userId del contenedor de la app; sin contenedor (deploy borrado con sus datos
+// conservados), el del registro. A cualquier otro se le responde 404, como en DELETE /deploy.
+async function volumeAccess(req, subdomain) {
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(subdomain)) throw httpError(400, 'Subdominio inválido');
+    const containers = await docker.listContainers({ all: true });
+    const names = [`/container-${subdomain}`, `/container-${subdomain}-backend`, `/container-${subdomain}-frontend`];
+    const appContainers = containers.filter(c => c.Names.some(n => names.includes(n)));
+    const ownerId = appContainers[0]?.Labels?.['deploy.userId'] || readVolumes()[subdomain]?.userId;
+    if (!ownerId || (ownerId !== String(req.user.id) && !isAdminUser(req.user))) throw httpError(404, 'No se encontró el proyecto.');
+    return { ownerId, containers, appContainers };
+}
+
+async function volumeView(subdomain, { ownerId, containers, appContainers }) {
+    const entry = volumeEntry(subdomain, ownerId) || { mounts: [], suggested: [] };
+    const sizes = await volumeSizes();
+    // Lo que tiene montado el contenedor que corre (la etiqueta lleva solo las rutas)
+    const mountedLabel = appContainers.map(c => c.Labels['deploy.volumes']).find(v => v !== undefined) || '';
+    const mounted = mountedLabel ? mountedLabel.split(',').filter(Boolean) : [];
+    const paths = entry.mounts.map(m => ({ path: m.path, sizeBytes: sizes.get(m.volume) ?? null, active: mounted.includes(m.path) }));
+    const configured = entry.mounts.map(m => m.path);
+    const pending = appContainers.length > 0
+        && (configured.length !== mounted.length || configured.some(p => !mounted.includes(p)));
+
+    let database = null;
+    const db = containers.find(c => c.Names.includes(`/db-${subdomain}`));
+    const dbVol = dbVolumeName(ownerId, subdomain);
+    if (db || sizes.has(dbVol)) {
+        const fixed = !db || (db.Mounts || []).some(m => m.Name === dbVol);
+        database = { fixedVolume: fixed, sizeBytes: fixed ? (sizes.get(dbVol) ?? null) : null };
+    }
+    const totalBytes = paths.reduce((s, p) => s + (p.sizeBytes || 0), 0) + (database?.sizeBytes || 0);
+    return {
+        subdomain,
+        paths,
+        pending,
+        suggested: (entry.suggested || []).filter(s => !configured.includes(s.path)),
+        database,
+        totalBytes,
+        max: MAX_MOUNTS,
+        deployed: appContainers.length > 0,
+    };
+}
+
+app.get('/deploys/:subdomain/volumes', requireAuth, async (req, res) => {
+    try {
+        const access = await volumeAccess(req, req.params.subdomain);
+        res.json(await volumeView(req.params.subdomain, access));
+    } catch (e) {
+        res.status(e.status || 500).json({ error: e.message });
+    }
+});
+
+app.put('/deploys/:subdomain/volumes', requireAuth, async (req, res) => {
+    try {
+        const { subdomain } = req.params;
+        const access = await volumeAccess(req, subdomain);
+        const paths = validateMountPaths(req.body?.paths);
+        setMounts(subdomain, access.ownerId, paths);   // el dueño sigue siendo el del deploy aunque edite el admin
+        console.log(`[Volumes] ${subdomain}: rutas persistentes = ${paths.join(', ') || '(ninguna)'} (se aplican en el siguiente deploy)`);
+        res.json(await volumeView(subdomain, access));
+    } catch (e) {
+        res.status(e.status || 500).json({ error: e.message });
+    }
+});
 
 // 3. Borrar Proyecto (solo el dueño)
 app.delete('/deploy/:subdomain', requireAuth, async (req, res) => {
@@ -3741,7 +3890,7 @@ app.delete('/deploy/:subdomain', requireAuth, async (req, res) => {
             return res.status(404).json({ status: 'warning', message: `No se encontró el proyecto.` });
         }
 
-        const removed = await removeDeployContainers(subdomain, containers);
+        const removed = await removeDeployContainers(subdomain, containers, { purgeData: wantsPurgeData(req) });
 
         if (removed.length) {
             res.json({ status: 'success', message: `Proyecto ${subdomain} eliminado correctamente.` });
@@ -3791,6 +3940,8 @@ app.get('/deploys', requireAuth, async (req, res) => {
                         .map(([domain]) => ({ domain })),
                     // Solo cuántas: los valores se piden aparte con GET /deploys/:subdomain/env
                     envCount: getDeployEnv(subdomain).length,
+                    // Rutas persistentes configuradas (solo las rutas: el tamaño se pide con GET /deploys/:subdomain/volumes)
+                    volumes: getMounts(subdomain, labels['deploy.userId']).map(m => m.path),
                 };
             }
 
@@ -3897,6 +4048,269 @@ const STATIC_SITES_DIR = path.join(DEPLOYS_DIR, 'static_sites');
 const NGINX_CONFIGS_DIR = path.join(DEPLOYS_DIR, 'nginx_configs');
 const STATIC_PROJECTS_FILE = path.join(DEPLOYS_DIR, 'static_projects.json');
 const WEBHOOK_URL = process.env.WEBHOOK_URL || 'http://host.docker.internal:9000/hooks/deploy-static';
+
+// ==========================================
+// --- VOLÚMENES PERSISTENTES POR DEPLOY ---
+// ==========================================
+// Volúmenes de Docker con nombre (no carpetas del host): sin problemas de permisos y sin depender
+// de la ruta del host. El registro vive aparte porque el contenedor se destruye en cada deploy.
+// Nunca se borra un volumen al quitar un contenedor: solo cuando alguien lo pide explícitamente.
+const VOLUMES_DIR = process.env.VOLUMES_DIR || path.join(DEPLOYS_DIR, 'volumes');
+const VOLUMES_FILE = path.join(VOLUMES_DIR, 'volumes.json');
+const MAX_MOUNTS = 5;
+const MOUNT_PATH_RE = /^\/[A-Za-z0-9._\-/]+$/;
+const FORBIDDEN_MOUNT_PREFIXES = ['/proc', '/sys', '/dev', '/etc', '/boot', '/bin', '/sbin', '/lib', '/lib32', '/lib64',
+    '/usr', '/run', '/var/run', '/root'];
+const DB_DATA_PATHS = { postgres: '/var/lib/postgresql/data', mysql: '/var/lib/mysql' };
+const VOLUME_HELPER_IMAGE = process.env.VOLUME_HELPER_IMAGE || 'busybox:1.36';
+const VOLUME_BACKUP_TIMEOUT_MS = Number(process.env.VOLUME_BACKUP_TIMEOUT_MS) || 90 * 1000;
+const NO_STORAGE_NOTICE = 'ℹ Este deploy no tiene almacenamiento persistente. Los archivos que tu app escriba dentro del contenedor '
+    + 'se pierden en cada deploy. Configura una ruta persistente en "Almacenamiento".';
+
+function volumeIdPart(s) {
+    return String(s).toLowerCase().replace(/[^a-z0-9_.-]/g, '-');
+}
+function volumeName(userId, subdomain, mountPath) {
+    const h = crypto.createHash('sha1').update(mountPath).digest('hex').slice(0, 8);
+    return `sd-${volumeIdPart(userId)}-${subdomain}-${h}`.toLowerCase();
+}
+function dbVolumeName(userId, subdomain) {
+    return `sd-${volumeIdPart(userId)}-${subdomain}-db`.toLowerCase();
+}
+
+function badRequest(msg) {
+    return Object.assign(new Error(msg), { status: 400 });
+}
+
+// Normaliza (sin / final, sin //) y valida una ruta del contenedor
+function normalizeMountPath(input) {
+    if (typeof input !== 'string') throw badRequest('Ruta inválida');
+    const raw = input.trim();
+    if (!raw.startsWith('/')) throw badRequest(`"${raw}" no es una ruta absoluta: debe empezar por /`);
+    if (raw.includes('..')) throw badRequest(`"${raw}" no puede contener ..`);
+    const p = raw.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+    if (p === '/') throw badRequest('No se puede persistir la raíz del contenedor (/)');
+    if (!MOUNT_PATH_RE.test(p)) throw badRequest(`"${p}" tiene caracteres no permitidos (usa letras, números, . _ - y /)`);
+    if (p.includes('docker.sock')) throw badRequest(`"${p}" no está permitida`);
+    const bad = FORBIDDEN_MOUNT_PREFIXES.find(pre => p === pre || p.startsWith(pre + '/'));
+    if (bad) throw badRequest(`"${p}" es una ruta del sistema (${bad}) y no se puede montar`);
+    return p;
+}
+
+function validateMountPaths(list) {
+    if (!Array.isArray(list)) throw badRequest('paths debe ser una lista de rutas');
+    if (list.length > MAX_MOUNTS) throw badRequest(`Máximo ${MAX_MOUNTS} rutas persistentes por deploy`);
+    const paths = list.map(normalizeMountPath);
+    for (let i = 0; i < paths.length; i++) {
+        for (let j = 0; j < paths.length; j++) {
+            if (i === j) continue;
+            if (paths[i] === paths[j]) throw badRequest(`La ruta ${paths[i]} está repetida`);
+            if (paths[i].startsWith(paths[j] + '/')) throw badRequest(`${paths[i]} está dentro de ${paths[j]}: deja solo una de las dos`);
+        }
+    }
+    return paths;
+}
+
+// ── Registro: { <subdominio>: { userId, mounts: [{ path, volume }], suggested: [], db: { ... } } } ──
+function readVolumes() {
+    try { return JSON.parse(fs.readFileSync(VOLUMES_FILE, 'utf8')) || {}; } catch { return {}; }
+}
+function writeVolumes(data) {
+    fs.mkdirSync(VOLUMES_DIR, { recursive: true });
+    const tmp = `${VOLUMES_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, VOLUMES_FILE);   // escritura atómica
+}
+// Solo cuenta la entrada del mismo dueño: otro usuario con el mismo subdominio no hereda rutas ni datos
+function volumeEntry(subdomain, userId) {
+    const e = readVolumes()[subdomain];
+    return e && (userId === undefined || e.userId === String(userId)) ? e : null;
+}
+function getMounts(subdomain, userId) {
+    return volumeEntry(subdomain, userId)?.mounts || [];
+}
+function updateVolumeEntry(subdomain, userId, fn) {
+    const all = readVolumes();
+    const cur = all[subdomain];
+    const entry = cur && cur.userId === String(userId) ? cur : { userId: String(userId), mounts: [] };
+    fn(entry);
+    entry.updatedAt = new Date().toISOString();
+    all[subdomain] = entry;
+    writeVolumes(all);
+    return entry;
+}
+function setMounts(subdomain, userId, paths) {
+    return updateVolumeEntry(subdomain, userId, (e) => {
+        e.mounts = paths.map(p => ({ path: p, volume: volumeName(userId, subdomain, p) }));
+        e.suggested = (e.suggested || []).filter(s => !paths.includes(s.path));
+    });
+}
+function deleteMounts(subdomain) {
+    const all = readVolumes();
+    if (all[subdomain]) { delete all[subdomain]; writeVolumes(all); }
+}
+function getDbMeta(subdomain, userId) {
+    const db = volumeEntry(subdomain, userId)?.db;
+    if (!db) return null;
+    try { return { ...db, password: envDecrypt(db.password) }; } catch { return null; }
+}
+function setDbMeta(subdomain, userId, meta) {
+    updateVolumeEntry(subdomain, userId, (e) => {
+        e.db = { type: meta.type, name: meta.name, user: meta.user, password: envEncrypt(meta.password), volume: meta.volume };
+    });
+}
+
+// ── Docker ──
+async function ensureVolume(name, labels) {
+    try {
+        await docker.getVolume(name).inspect();
+        return { created: false };
+    } catch (e) {
+        if (e.statusCode && e.statusCode !== 404) throw e;
+    }
+    await docker.createVolume({ Name: name, Labels: labels });
+    forgetVolumeSizes();
+    return { created: true };
+}
+function volumeLabels(userId, subdomain, mountPath, kind = 'app') {
+    return {
+        'stardest.volume': 'true',
+        'stardest.kind': kind,
+        'deploy.userId': String(userId),
+        'deploy.subdomain': subdomain,
+        'stardest.mountPath': mountPath,
+    };
+}
+
+// Montajes del contenedor de la app: se leen siempre del registro (deploy, Redeploy y webhook)
+async function deployMounts(subdomain, userId) {
+    const mounts = getMounts(subdomain, userId);
+    if (!mounts.length) {
+        deployLog(subdomain, 'info', NO_STORAGE_NOTICE);
+        return { Mounts: [], labels: {} };
+    }
+    for (const m of mounts) await ensureVolume(m.volume, volumeLabels(userId, subdomain, m.path));
+    deployLog(subdomain, 'info', `Almacenamiento persistente: ${mounts.map(m => m.path).join(', ')}`);
+    return {
+        Mounts: mounts.map(m => ({ Type: 'volume', Source: m.volume, Target: m.path })),
+        labels: { 'deploy.volumes': mounts.map(m => m.path).join(',') },   // solo las rutas
+    };
+}
+
+// ── Sugerencias: VOLUME del Dockerfile y volumes: del servicio en el compose ──
+function dockerfileVolumePaths(text) {
+    const out = [];
+    for (const line of String(text || '').split('\n')) {
+        const m = line.match(/^\s*VOLUME\s+(.+)$/i);
+        if (!m) continue;
+        const arg = m[1].trim();
+        if (arg.startsWith('[')) {
+            try { out.push(...JSON.parse(arg).map(String)); } catch { /* VOLUME mal escrito */ }
+        } else {
+            out.push(...arg.split(/\s+/));
+        }
+    }
+    return out;
+}
+function composeServiceVolumePaths(serviceConfig) {
+    const out = [];
+    for (const v of serviceConfig?.volumes || []) {
+        if (typeof v === 'string') {
+            const parts = v.split(':');
+            out.push(parts.length === 1 ? parts[0] : parts[1]);   // "fuente:destino[:modo]" o solo "destino"
+        } else if (v && typeof v === 'object' && typeof v.target === 'string') {
+            out.push(v.target);
+        }
+    }
+    return out;
+}
+// Lista sin repetidas y solo con rutas que pasarían la validación
+function cleanSuggestions(items) {
+    const seen = new Map();
+    for (const { path: p, source } of items) {
+        try {
+            const n = normalizeMountPath(p);
+            if (!seen.has(n)) seen.set(n, { path: n, source });
+        } catch { /* ruta del sistema, relativa o docker.sock: no se sugiere */ }
+    }
+    return [...seen.values()];
+}
+function suggestMountPaths({ dockerfilePath, serviceConfig }) {
+    const items = [];
+    if (dockerfilePath && fs.existsSync(dockerfilePath)) {
+        for (const p of dockerfileVolumePaths(fs.readFileSync(dockerfilePath, 'utf8'))) items.push({ path: p, source: 'Dockerfile' });
+    }
+    for (const p of composeServiceVolumePaths(serviceConfig)) items.push({ path: p, source: 'docker-compose.yml' });
+    return cleanSuggestions(items);
+}
+// Se guardan para la interfaz y se avisan en el log; nunca se activan solas
+function recordSuggestions(subdomain, userId, suggestions) {
+    const active = new Set(getMounts(subdomain, userId).map(m => m.path));
+    const pending = suggestions.filter(s => !active.has(s.path));
+    const prev = volumeEntry(subdomain, userId);
+    if (!pending.length && !prev?.suggested?.length) return;
+    updateVolumeEntry(subdomain, userId, (e) => { e.suggested = pending; });
+    if (pending.length) {
+        deployLog(subdomain, 'info', `ℹ Rutas que parecen necesitar persistencia: ${pending.map(s => `${s.path} (${s.source})`).join(', ')}. `
+            + 'Actívalas en "Almacenamiento".');
+    }
+}
+
+// ── Tamaño: docker system df (una llamada para todos), cacheado 60 s ──
+let volumeSizeCache = { at: 0, sizes: null };
+function forgetVolumeSizes() { volumeSizeCache = { at: 0, sizes: null }; }
+async function volumeSizes() {
+    if (volumeSizeCache.sizes && Date.now() - volumeSizeCache.at < 60 * 1000) return volumeSizeCache.sizes;
+    const sizes = new Map();
+    try {
+        const df = await docker.df();
+        for (const v of df.Volumes || []) {
+            const s = v.UsageData?.Size;
+            sizes.set(v.Name, typeof s === 'number' && s >= 0 ? s : null);
+        }
+    } catch (e) {
+        console.warn(`[Volumes] docker df: ${e.message}`);
+    }
+    volumeSizeCache = { at: Date.now(), sizes };
+    return sizes;
+}
+async function listStardestVolumes() {
+    const r = await docker.listVolumes();
+    return (r.Volumes || []).filter(v => v.Labels && v.Labels['stardest.volume'] === 'true');
+}
+// Disco de un usuario en volúmenes (sus rutas persistentes y sus bases automáticas)
+async function userVolumesBytes(userId) {
+    const [vols, sizes] = await Promise.all([listStardestVolumes().catch(() => []), volumeSizes()]);
+    return vols.filter(v => v.Labels['deploy.userId'] === String(userId))
+        .reduce((s, v) => s + (sizes.get(v.Name) || 0), 0);
+}
+
+// Borra los volúmenes de un deploy (rutas persistentes y su base). Solo con petición explícita.
+async function purgeDeployVolumes(subdomain, ownerId) {
+    const names = new Set(getMounts(subdomain, ownerId).map(m => m.volume));
+    for (const v of await listStardestVolumes().catch(() => [])) {
+        if (v.Labels['deploy.subdomain'] === subdomain && v.Labels['deploy.userId'] === String(ownerId)) names.add(v.Name);
+    }
+    const removed = [];
+    for (const n of names) {
+        try { await docker.getVolume(n).remove(); removed.push(n); }
+        catch (e) { if (e.statusCode !== 404) console.warn(`[Volumes] no se pudo borrar ${n}: ${e.message}`); }
+    }
+    deleteMounts(subdomain);
+    forgetVolumeSizes();
+    return removed;
+}
+
+// Imagen auxiliar para respaldos: se descarga la primera vez
+async function ensureHelperImage() {
+    try { await docker.getImage(VOLUME_HELPER_IMAGE).inspect(); return; } catch { /* hay que descargarla */ }
+    await new Promise((resolve, reject) => {
+        docker.pull(VOLUME_HELPER_IMAGE, (err, stream) => {
+            if (err) return reject(err);
+            docker.modem.followProgress(stream, (e) => (e ? reject(e) : resolve()));
+        });
+    });
+}
 
 // root_dir: carpeta del repo donde corre build_cmd y dentro de la cual se resuelve output_dir.
 // Los registros anteriores no lo tienen: "." (la raíz, como hasta ahora).
@@ -4463,8 +4877,8 @@ app.delete('/admin/deploys/:subdomain', ...adminOnly, async (req, res) => {
     const { subdomain } = req.params;
     if (!/^[a-z0-9][a-z0-9-]*$/.test(subdomain)) return res.status(400).json({ error: 'Subdominio inválido' });
     try {
-        const removed = await removeDeployContainers(subdomain);
-        audit(req, 'deploy_delete', subdomain);
+        const removed = await removeDeployContainers(subdomain, undefined, { purgeData: wantsPurgeData(req) });
+        audit(req, wantsPurgeData(req) ? 'deploy_delete_purge' : 'deploy_delete', subdomain);
         res.json({ ok: true, removed });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -4506,6 +4920,154 @@ app.post('/admin/maintenance', ...adminOnly, (req, res) => {
     deploysPaused = !!req.body?.paused;
     audit(req, deploysPaused ? 'deploys_paused' : 'deploys_resumed');
     res.json({ paused: deploysPaused });
+});
+
+// ── Volúmenes (Console): todos los stardest.volume=true con dueño, tamaño y si quedaron huérfanos ──
+const VOLUME_NAME_RE = /^sd-[a-z0-9_.-]+$/;
+
+async function adminVolume(name) {
+    if (!VOLUME_NAME_RE.test(name)) throw httpError(400, 'Nombre de volumen inválido');
+    try {
+        const v = await docker.getVolume(name).inspect();
+        if (v.Labels?.['stardest.volume'] !== 'true') throw httpError(404, 'No es un volumen de StarDest');
+        return v;
+    } catch (e) {
+        if (e.status) throw e;
+        if (e.statusCode === 404) throw httpError(404, 'Ese volumen no existe');
+        throw e;
+    }
+}
+
+app.get('/admin/volumes', ...adminOnly, async (req, res) => {
+    try {
+        const [vols, sizes, containers] = await Promise.all([listStardestVolumes(), volumeSizes(), docker.listContainers({ all: true })]);
+        const registry = readVolumes();
+        const inUse = new Set(containers.flatMap(c => (c.Mounts || []).map(m => m.Name)).filter(Boolean));
+        const ownerOf = (sub) => {
+            const names = [`/container-${sub}`, `/container-${sub}-backend`, `/container-${sub}-frontend`];
+            return containers.find(c => c.Names.some(n => names.includes(n)))?.Labels?.['deploy.userId'] || null;
+        };
+        const users = (() => { try { return readJsonFile(SPACE_USERS_FILE); } catch { return {}; } })();
+        const volumes = vols.map(v => {
+            const L = v.Labels;
+            const sub = L['deploy.subdomain'];
+            const owner = L['deploy.userId'];
+            const deployOwner = ownerOf(sub);
+            const reg = registry[sub];
+            const registered = reg?.userId === owner && (reg.mounts.some(m => m.volume === v.Name) || reg.db?.volume === v.Name);
+            return {
+                name: v.Name,
+                kind: L['stardest.kind'] || 'app',
+                subdomain: sub,
+                userId: owner,
+                owner: users[owner]?.login || users[owner]?.email || users[owner]?.name || null,
+                mountPath: L['stardest.mountPath'] || null,
+                sizeBytes: sizes.get(v.Name) ?? null,
+                createdAt: v.CreatedAt || null,
+                inUse: inUse.has(v.Name),
+                // Huérfano: su deploy ya no existe (o ahora es de otro usuario)
+                orphan: deployOwner !== owner,
+                registered,
+            };
+        }).sort((a, b) => (a.subdomain || '').localeCompare(b.subdomain || '') || a.name.localeCompare(b.name));
+        res.json({ volumes, totalBytes: volumes.reduce((s, v) => s + (v.sizeBytes || 0), 0) });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.delete('/admin/volumes/:name', ...adminOnly, async (req, res) => {
+    try {
+        const v = await adminVolume(req.params.name);
+        if (req.query.confirm !== v.Name) throw httpError(400, 'Falta confirmar con el nombre del volumen');
+        try {
+            await docker.getVolume(v.Name).remove();
+        } catch (e) {
+            if (e.statusCode === 409) throw httpError(409, 'El volumen está en uso por un contenedor: detén o borra el deploy primero');
+            throw e;
+        }
+        // Que el registro no siga apuntando a un volumen que ya no existe
+        const sub = v.Labels['deploy.subdomain'];
+        const all = readVolumes();
+        const e = all[sub];
+        if (e && e.userId === v.Labels['deploy.userId']) {
+            e.mounts = e.mounts.filter(m => m.volume !== v.Name);
+            if (e.db?.volume === v.Name) delete e.db;
+            if (!e.mounts.length && !e.db && !(e.suggested || []).length) delete all[sub];
+            writeVolumes(all);
+        }
+        forgetVolumeSizes();
+        audit(req, 'volume_delete', v.Name);
+        res.json({ ok: true });
+    } catch (e) {
+        res.status(e.status || 500).json({ error: e.message });
+    }
+});
+
+// Enlace firmado (2 min) para descargar el respaldo con un <a href>: el navegador no manda X-Admin-Token
+app.post('/admin/volumes/:name/backup-link', ...adminOnly, async (req, res) => {
+    try {
+        const v = await adminVolume(req.params.name);
+        const token = jwt.sign({ k: 'volume-backup', sub: String(req.adminUser.id), v: v.Name }, FILE_LINK_KEY, { expiresIn: '2m' });
+        res.json({ url: `/api/admin/volumes/${encodeURIComponent(v.Name)}/backup?t=${encodeURIComponent(token)}` });
+    } catch (e) {
+        res.status(e.status || 500).json({ error: e.message });
+    }
+});
+
+// Con ?t= vale el enlace firmado (de un admin y para este volumen); sin él, la sesión de consola
+function volumeBackupAuth(req, res, next) {
+    if (!req.query.t) return requireAdmin(req, res, () => requireAdminSession(req, res, next));
+    try {
+        const p = jwt.verify(String(req.query.t), FILE_LINK_KEY);
+        if (p.k !== 'volume-backup' || p.v !== req.params.name || !ADMIN_GITHUB_IDS.includes(String(p.sub))) throw new Error('scope');
+        req.adminUser = { id: p.sub };
+        next();
+    } catch {
+        res.status(404).json({ error: 'Not found' });
+    }
+}
+
+// Respaldo: tar.gz del volumen, generado al vuelo (no se guarda copia en el servidor).
+// Cloudflare corta a los 100 s: pasado el límite se aborta.
+app.get('/admin/volumes/:name/backup', volumeBackupAuth, async (req, res) => {
+    let helper = null;
+    let timer = null;
+    try {
+        const v = await adminVolume(req.params.name);
+        await ensureHelperImage();
+        helper = await docker.createContainer({
+            Image: VOLUME_HELPER_IMAGE,
+            Cmd: ['tar', 'czf', '-', '-C', '/data', '.'],
+            Labels: { 'stardest.helper': 'volume-backup' },
+            HostConfig: { Mounts: [{ Type: 'volume', Source: v.Name, Target: '/data', ReadOnly: true }], NetworkMode: 'none', AutoRemove: false },
+        });
+        const stream = await helper.attach({ stream: true, stdout: true, stderr: true });
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('Content-Disposition', `attachment; filename="${v.Name}-${stamp}.tar.gz"`);
+        res.setHeader('Cache-Control', 'no-store');
+        const errors = [];
+        const stderr = new (require('stream').Writable)({ write(chunk, _enc, cb) { errors.push(chunk.toString()); cb(); } });
+        docker.modem.demuxStream(stream, res, stderr);
+        timer = setTimeout(() => {
+            console.warn(`[Volumes] respaldo de ${v.Name}: pasó el límite de ${VOLUME_BACKUP_TIMEOUT_MS / 1000} s`);
+            helper.kill().catch(() => {});
+        }, VOLUME_BACKUP_TIMEOUT_MS);
+        req.on('close', () => { if (!res.writableEnded) helper?.kill().catch(() => {}); });
+        await helper.start();
+        const result = await helper.wait();
+        clearTimeout(timer);
+        if (result.StatusCode !== 0) console.warn(`[Volumes] respaldo de ${v.Name} terminó con ${result.StatusCode}: ${errors.join('').slice(0, 300)}`);
+        audit(req, 'volume_backup', v.Name);
+        res.end();
+    } catch (e) {
+        clearTimeout(timer);
+        if (!res.headersSent) res.status(e.status || 500).json({ error: e.message });
+        else res.destroy(e);
+    } finally {
+        if (helper) helper.remove({ force: true }).catch(() => {});
+    }
 });
 
 app.post('/admin/prune', ...adminOnly, async (req, res) => {
@@ -5341,9 +5903,10 @@ async function spaceRamUsed(userId, deploys) {
     return bytes;
 }
 
-// Disco: su carpeta de archivos + los sitios estáticos de sus subdominios
+// Disco: su carpeta de archivos + sus volúmenes + los sitios estáticos de sus subdominios
 async function spaceDiskUsed(userId, deploys, { fresh = false } = {}) {
     let total = await dirBytes(spaceFilesRoot(userId), { fresh });
+    total += await userVolumesBytes(userId);   // rutas persistentes y bases automáticas de sus deploys
     for (const d of deploys) {
         const site = path.join(STATIC_SITES_DIR, d.subdomain);
         if (fs.existsSync(site)) total += await dirBytes(site, { fresh });
@@ -5577,7 +6140,7 @@ app.delete('/admin/spaces/:userId', ...adminOnly, async (req, res) => {
         let extras = { databases: 0, domains: 0 };
         if (purge) {
             const containers = await docker.listContainers({ all: true });
-            for (const d of userDeploys(space.userId, containers)) removed.push(...await removeDeployContainers(d.subdomain, containers));
+            for (const d of userDeploys(space.userId, containers)) removed.push(...await removeDeployContainers(d.subdomain, containers, { purgeData: true }));
             extras = await purgeSpaceExtras(space.userId);
             const root = spaceFilesRoot(space.userId);
             spaceFiles.dropUploads(root);
@@ -6039,7 +6602,8 @@ app.post('/space/apps/:id/redeploy', ...spaceApi, spaceHandler(async (req, res) 
 
 app.delete('/space/apps/:id', ...spaceApi, spaceHandler(async (req, res) => {
     const { subdomain } = await assertCanManage(req, req.params.id, { kind: 'app' });
-    const removed = await removeDeployContainers(subdomain);   // también borra sus dominios, variables y secreto
+    // También borra sus dominios, variables y secreto; sus datos solo si se pide
+    const removed = await removeDeployContainers(subdomain, undefined, { purgeData: wantsPurgeData(req) });
     console.log(`[Spaces] ${req.user.id}: deploy ${subdomain} borrado`);
     res.json({ ok: true, removed });
 }));
